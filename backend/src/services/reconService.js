@@ -45,6 +45,7 @@ export function baseCte(compare) {
   nl AS (
     -- เลือกเฉพาะคอลัมน์ที่ใช้ (ไม่ดึง raw ที่เป็น jsonb ขนาดใหญ่ ช่วยให้เร็วขึ้นมากเมื่อเลือกช่วงทั้งปี)
     SELECT l.id, l.pid, l.hn, l.service_date, l.patient_name, l.fund, l.rep_no, l.tran_id, l.stm_doc, l.stm_period,
+           (SELECT b.file_name FROM import_batches b WHERE b.id = l.batch_id) AS file_name,
            l.claim_amount, l.compensated, l.error_code, l.fund_amounts,
            CASE WHEN c1.c IS NOT NULL THEN l.pid WHEN c2.c IS NOT NULL THEN c2.mkey ELSE l.pid END AS mkey,
            COALESCE(c1.c, c2.c, 0) AS his_n
@@ -76,6 +77,7 @@ export function baseCte(compare) {
            string_agg(DISTINCT nk.rep_no, ', ') AS rep_no,
            string_agg(DISTINCT nk.tran_id, ', ') AS tran_id,
            string_agg(DISTINCT nk.stm_doc, ', ') AS stm_docs,
+           string_agg(DISTINCT nk.file_name, ', ') AS file_names,   -- ไฟล์ที่นำเข้ารายการนี้ (หลายรอบ = หลายไฟล์)
            COUNT(*)::int AS line_count,
            MAX(nk.claim_amount) AS claim_amount,          -- ส่งซ้ำไม่นับยอดเรียกเก็บซ้ำ
            SUM(nk.compensated) AS compensated,             -- ยอดชดเชยและยอดปรับปรุงทุกรอบรวมกัน
@@ -91,11 +93,11 @@ export function baseCte(compare) {
   ),
   j AS (
     SELECT h.vn, h.hn, h.cid, h.vstdate, h.pttype, h.pttype_name, h.hipdata_code, h.pdx,
-           h.income, h.uc_money,
+           h.income, h.uc_money, h.paid_self_claimable, h.paid_self_other,
            n.id AS line_id, n.rep_no, n.tran_id, n.hn AS nhso_hn, n.pid,
            COALESCE(n.patient_name, h.ptname) AS patient_name,
            n.service_date, n.fund, n.claim_amount, n.compensated, n.error_code,
-           n.fund_amounts, n.stm_docs, n.line_count,
+           n.fund_amounts, n.stm_docs, n.file_names, n.line_count,
            GREATEST(COALESCE(h.grp_n, 0), COALESCE(n.grp_n, 0)) AS grp_n
     FROM h
     FULL OUTER JOIN n ON n.mkey = h.mkey AND n.service_date = h.vstdate AND n.rk = h.rk

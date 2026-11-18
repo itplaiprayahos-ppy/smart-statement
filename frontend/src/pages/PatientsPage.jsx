@@ -143,6 +143,11 @@ function RowDetail({ r }) {
                 <Field label="กองทุน">{r.fund ? `${r.fund.code} ${r.fund.name || ''}` : <span className="muted">ไม่เข้าเกณฑ์กองทุนที่ตั้งค่า</span>}</Field>
                 {r.fund?.activities && <Field label="กิจกรรม">{r.fund.activities}</Field>}
                 <Field label="เรียกเก็บ (HOSxP)">{money(r.uc_money)}</Field>
+                <Field label="เก็บจากผู้ป่วย">
+                  {r.self_paid === null
+                    ? <span className="muted">ยังไม่มีข้อมูล (ดึงข้อมูล HOSxP ใหม่)</span>
+                    : <>{money(r.self_paid)}<span className="muted"> · ชำระเองเบิกได้ (01) {money(r.self_claimable)} · ชำระเองเบิกไม่ได้ (03) {money(r.self_other)}</span></>}
+                </Field>
                 {r.eligible && r.his_fund_amount !== null && Math.abs(r.his_fund_amount - r.uc_money) >= 0.01 && (
                   <Field label={`ตั้งเบิก (กองทุน ${r.fund.code})`}>{money(r.his_fund_amount)}</Field>
                 )}
@@ -167,6 +172,7 @@ function RowDetail({ r }) {
               )}
               {r.rep.tran_id && <Field label="TRAN_ID">{r.rep.tran_id}</Field>}
               {r.rep.rep_no && <Field label="REP No.">{r.rep.rep_no}</Field>}
+              {r.rep.file_names && <Field label="ไฟล์ที่นำเข้า">{r.rep.file_names}</Field>}
               {r.rep.error_code && (
                 <div className="err-block">
                   <div className="fw-semibold">ติด {r.rep.error_code}</div>
@@ -433,14 +439,25 @@ export default function PatientsPage() {
         const other = ['NO_HIS', 'REP_DIFF', 'STM_NO_REP', 'STM_DIFF', 'EXTRA'].map((k) => [k, data.problems[k]]).filter(([k, p]) => p && (p.count > 0 || problem === k));
         const scopeText = [point.length ? point.map((c) => pointName.get(c) || c).join(', ') : 'ทุกห้อง/แผนก',
           fund.length ? `กองทุน ${fund.join(', ')}` : 'ทุกกองทุน', search ? `ค้นหา “${search}”` : null].filter(Boolean).join(' · ');
+        // ช่องยอดเงิน: [ชื่อ, ค่า, คลาส, คำอธิบายตอนชี้เมาส์]
+        // "ได้รับ" เปลี่ยนตามตัวกรอง: เลือกกองทุน = ยอดของกองทุนนั้น, ไม่เลือก = ยอดชดเชยทั้ง visit
         const M = [
-          [m.roomOnly ? 'ค่าใช้จ่าย (ห้องที่เลือก)' : 'ค่าใช้จ่าย (HOSxP)', m.cost, '', m.roomOnly ? 'เฉพาะค่าใช้จ่ายของห้องที่เลือก' : 'ค่าใช้จ่ายทั้ง visit'],
-          ['เรียกเก็บ (HOSxP)', m.hisClaim, '', 'ยอดลูกหนี้สิทธิใน HOSxP'],
-          ['ตั้งเบิก (กองทุน)', m.fundClaim, 'grp', 'ยอดของรายการที่เข้าเกณฑ์กองทุน'],
-          ['เรียกเก็บ (REP)', m.repClaim, '', 'ยอดที่ส่งเบิกใน REP'],
-          ['ได้รับ (REP)', m.repPaid, 'paid', 'ยอดชดเชยใน REP ทั้ง visit'],
-          ['ได้รับ (กองทุน)', m.fundPaid, 'paid grp', 'ยอดในคอลัมน์ของกองทุนในไฟล์ REP (ตรงกับหน้าภาพรวม)'],
-          ['โอนจริง (STM)', m.stmPaid, 'paid', 'ยอดชดเชยสุทธิในไฟล์ Statement'],
+          [m.roomOnly ? 'ค่าใช้จ่าย (ห้องที่เลือก)' : 'ค่าใช้จ่าย (HOSxP)', m.cost, '',
+            m.roomOnly
+              ? 'ค่าใช้จ่ายรวมทุกประเภทการชำระ (ลูกหนี้สิทธิ + ผู้ป่วยจ่ายเอง) เฉพาะรายการของห้อง/แผนกที่เลือก'
+              : 'ค่าใช้จ่ายรวมของทุก visit ในตัวกรอง ทุกประเภทการชำระ (ลูกหนี้สิทธิ + ผู้ป่วยจ่ายเอง) จาก HOSxP'],
+          ['เรียกเก็บ (HOSxP)', m.hisClaim, '',
+            'ยอดลูกหนี้สิทธิ (paidst 02) ใน HOSxP คือยอดที่โรงพยาบาลต้องส่งเบิก ไม่รวมที่ผู้ป่วยจ่ายเอง นับ 1 ครั้งต่อ visit'],
+          ['ตั้งเบิก (กองทุน)', m.fundClaim, 'grp',
+            'ยอดของรายการที่เข้าเกณฑ์กองทุนตามการตั้งค่า นับเฉพาะ visit ที่เข้าเกณฑ์ (กองทุนแบบสิทธิ/ICD เท่ากับเรียกเก็บทั้ง visit กองทุนแบบค่าบริการ นับเฉพาะรายการที่ตั้งไว้)'],
+          ['เก็บจากผู้ป่วย', m.selfPaid, '',
+            `ยอดที่ผู้ป่วยจ่ายเอง = ชำระเองเบิกได้ (01) + ชำระเองเบิกไม่ได้ (03) เงินเข้าจากผู้ป่วยโดยตรง ไม่ต้องส่งเบิก${m.selfPaidMissing ? ` · ${int(m.selfPaidMissing)} visit ยังไม่มียอดนี้ ให้ดึงข้อมูล HOSxP ใหม่` : ''}`],
+          [fund.length ? 'ได้รับ (กองทุน)' : 'ได้รับ (REP)', fund.length ? m.fundPaid : m.repPaid, 'paid grp',
+            fund.length
+              ? 'ยอดของกองทุนที่เลือกในไฟล์ REP (คอลัมน์ยอดที่ได้รับของกองทุน) ตรงกับหน้าภาพรวม'
+              : 'ยอดชดเชยที่ สปสช. จ่ายตามไฟล์ REP ของทั้ง visit รวมทุกรอบที่ส่งซ้ำ (ถ้าเลือกกองทุน จะแสดงเฉพาะยอดของกองทุนนั้น)'],
+          ['โอนจริง (STM)', m.stmPaid, 'paid',
+            'ยอดที่โอนเข้าบัญชีจริงตามไฟล์ Statement (ชดเชยสุทธิ) ว่างหรือ 0 = ยังไม่ได้นำเข้า Statement ของรอบนั้น'],
         ];
         return (
           <div className={loading ? 'is-loading' : ''}>
@@ -523,14 +540,15 @@ export default function PatientsPage() {
                   <SortTh k="todo" sort={sort} onSort={onSort}>สาเหตุ</SortTh>
                   <th>ต้องทำอะไร</th>
                   <SortTh k="his" sort={sort} onSort={onSort} className="num">เรียกเก็บ</SortTh>
+                  <SortTh k="selfpaid" sort={sort} onSort={onSort} className="num" title="ชำระเองเบิกได้ (01) + ชำระเองเบิกไม่ได้ (03) ที่เก็บจากผู้ป่วย">เก็บจากผู้ป่วย</SortTh>
                 </tr>
               </thead>
               <tbody>
-                {data.rows.length === 0 && <tr><td colSpan={8} className="text-center muted py-4">✓ ไม่มีรายการตามตัวกรองนี้</td></tr>}
+                {data.rows.length === 0 && <tr><td colSpan={9} className="text-center muted py-4">✓ ไม่มีรายการตามตัวกรองนี้</td></tr>}
                 {data.rows.map((r) => {
                   const isOpen = open === r.key;
                   const toggle = () => setOpen(isOpen ? null : r.key);
-                  const cols = point.length ? 7 : 8;
+                  const cols = point.length ? 8 : 9;
                   return (
                     <Fragment key={r.key}>
                       <tr className={`cmp-row ${isOpen ? 'open' : ''}`} onClick={toggle} tabIndex={0} aria-expanded={isOpen}
@@ -543,6 +561,7 @@ export default function PatientsPage() {
                         <td><span className={`todo-k ${r.todo.level}`}>{r.todo.title}</span></td>
                         <td className="todo-cell">{r.todo.text && r.todo.text !== '–' ? <span className="reason" title={r.todo.text}>{r.todo.text}</span> : <span className="muted">–</span>}</td>
                         <td className="num">{r.vn ? money(r.uc_money) : <span className="muted small">ไม่พบ visit</span>}</td>
+                        <td className="num">{r.self_paid === null ? <span className="muted">–</span> : money(r.self_paid)}</td>
                       </tr>
                       {isOpen && <tr className="detail-row"><td colSpan={cols}><RowDetail r={r} /></td></tr>}
                     </Fragment>

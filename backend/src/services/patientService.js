@@ -139,7 +139,8 @@ async function loadAll(range) {
     db.query(`${fundCte()}
       SELECT r.vn, COALESCE(r.hn, r.nhso_hn) AS hn, COALESCE(r.cid, r.pid) AS cid, r.patient_name,
              r.sdate::text AS sdate, r.pttype, r.pttype_name, r.hipdata_code, r.income, r.uc_money,
-             r.line_id, r.rep_no, r.tran_id, r.claim_amount, r.compensated, r.error_code,
+             r.paid_self_claimable, r.paid_self_other,
+             r.line_id, r.rep_no, r.tran_id, r.file_names, r.claim_amount, r.compensated, r.error_code,
              r.status AS rep_status, r.grp_n,
              x.fund_code, f.name AS fund_name, f.stm_required AS fund_stm, x.fund_status, x.stm_fund_amount, x.his_fund_amount,
              fact2.acts AS act_ids, fact2.names AS act_names
@@ -204,7 +205,7 @@ async function loadAll(range) {
     rows.push(finish({
       key, vn: null, sdate: e.sdate, hn: e.hn, cid: e.cid, patient_name: e.patient_name, pttype_name: null,
       fund: null, eligible: false, sent: false, paid: false, served: false,
-      his_total: null, uc_money: null, rep: null, rep_status: null, grp_n: 0, fund_paid: null,
+      his_total: null, uc_money: null, self_paid: null, self_claimable: null, self_other: null, rep: null, rep_status: null, grp_n: 0, fund_paid: null,
       stm: null, stm_required: false, stm_ok: false,
       registries, rooms: registries.map((t) => t.code), room_names: registries.map((t) => t.name).sort().join(', '), depAmounts: {},
       problems: ['REG_NO_HIS'],
@@ -217,7 +218,7 @@ async function loadAll(range) {
     rows.push(finish({
       key: `S:${g.tran_id}`, vn: null, sdate: g.sdate, hn: g.hn, cid: g.pid, patient_name: g.patient_name, pttype_name: g.fund,
       fund: null, eligible: false, sent: false, paid: false, served: false,
-      his_total: null, uc_money: null, rep: null, rep_status: null, grp_n: 0, fund_paid: null,
+      his_total: null, uc_money: null, self_paid: null, self_claimable: null, self_other: null, rep: null, rep_status: null, grp_n: 0, fund_paid: null,
       stm: st, stm_required: false, stm_ok: false,
       registries: [], rooms: [], room_names: '', depAmounts: {},
       problems: g.has_rep ? [] : ['STM_NO_REP'],
@@ -324,7 +325,11 @@ function buildRow(b, { depMap, regByVn, maps, reasons }) {
     eligible, sent, paid, served: !!b.vn,
     his_total: b.vn ? (deps.length ? deps.reduce((a, d) => a + d.amount, 0) : num(b.income)) : null,
     uc_money: ucMoney,
-    rep: sent ? { claim_amount: num(b.claim_amount), compensated: num(b.compensated), tran_id: b.tran_id, rep_no: b.rep_no, error_code: formatCodes(b.error_code) } : null,
+    // เก็บจากผู้ป่วย: 01 ชำระเองเบิกได้ + 03 ชำระเองเบิกไม่ได้ (null = ยังไม่ได้ดึง HOSxP ใหม่ หลังเพิ่มคอลัมน์นี้)
+    self_claimable: b.vn && b.paid_self_claimable !== null ? num(b.paid_self_claimable) : null,
+    self_other: b.vn && b.paid_self_other !== null ? num(b.paid_self_other) : null,
+    self_paid: b.vn && b.paid_self_claimable !== null && b.paid_self_other !== null ? num(b.paid_self_claimable) + num(b.paid_self_other) : null,
+    rep: sent ? { claim_amount: num(b.claim_amount), compensated: num(b.compensated), tran_id: b.tran_id, rep_no: b.rep_no, file_names: b.file_names || null, error_code: formatCodes(b.error_code) } : null,
     rep_status: b.rep_status, grp_n: Number(b.grp_n || 0),
     fund_paid: b.fund_code ? num(b.stm_fund_amount) : null,
     stm, stm_required: !!(b.fund_code && b.fund_stm && eligible), stm_ok: !!stm?.linked,
@@ -405,7 +410,7 @@ function scope(rows, { point, fund, search, base }, includeTracked = false) {
   return rows.filter((r) => (reg ? inRegistry(r, pts) || missingFromRegistry(r, pts) : !pts || r.rooms.some((c) => pts.has(c)))
     // กองทุน หรือกิจกรรมย่อย (รหัส "PP.a12" = กองทุน PP กิจกรรม id 12)
     && (fds ? fds.has(r.fund?.code || NO_FUND) || (r.fund?.act_ids || []).some((id) => fds.has(`${r.fund.code}.a${id}`)) : includeTracked || !r.tracked)
-    && (!q || [r.hn, r.cid, r.vn, r.patient_name, r.pttype_name, r.rep?.tran_id, r.rep?.rep_no, r.stm?.docs, ...(r.stm?.no_rep || []).map((x) => x.tran_id), r.fund?.code, r.fund?.name, r.fund?.activities]
+    && (!q || [r.hn, r.cid, r.vn, r.patient_name, r.pttype_name, r.rep?.tran_id, r.rep?.rep_no, r.rep?.file_names, r.stm?.docs, ...(r.stm?.no_rep || []).map((x) => x.tran_id), r.fund?.code, r.fund?.name, r.fund?.activities]
       .some((v) => v && String(v).toLowerCase().includes(q))));
 }
 const STEP_OK = {
@@ -477,7 +482,7 @@ function funnel(rows, pts) {
 
 const SORT = {
   sdate: (r) => r.sdate, hn: (r) => r.hn, patient: (r) => r.patient_name, fund: (r) => r.fund?.code,
-  room: (r) => r.room_names, stage: (r) => r.stage, sources: (r) => r.presence, his: (r) => r.his_total, rep: (r) => r.rep?.claim_amount, stm: (r) => r.stm?.total,
+  room: (r) => r.room_names, selfpaid: (r) => r.self_paid, stage: (r) => r.stage, sources: (r) => r.presence, his: (r) => r.his_total, rep: (r) => r.rep?.claim_amount, stm: (r) => r.stm?.total,
   todo: (r) => { const i = P_ORDER.findIndex((p) => r.problems.includes(p)); return i < 0 ? 99 : i; },
 };
 /** ลำดับเริ่มต้น: วันที่ แล้ว HN (เทียบสตริงตรง ๆ เร็วกว่าเรียงด้วยภาษาไทยมากเมื่อมีหลักแสนแถว) */
@@ -699,6 +704,8 @@ export async function listPatients(opts) {
     money: {
       cost: visitSum(scoped.filter((r) => r.served), (r) => costOf(r, pts)),
       hisClaim: visitSum(scoped.filter((r) => r.served), (r) => r.uc_money),
+      selfPaid: visitSum(scoped.filter((r) => r.served), (r) => r.self_paid),
+      selfPaidMissing: scoped.filter((r) => r.served && r.self_paid === null).length,
       repClaim: visitSum(scoped.filter((r) => r.sent), (r) => r.rep?.claim_amount),
       repPaid: visitSum(scoped.filter((r) => r.sent), (r) => r.rep?.compensated),
       stmPaid: visitSum(scoped.filter((r) => r.stm), (r) => r.stm.total),
@@ -742,6 +749,7 @@ export async function exportPatients(opts) {
     'ทะเบียน': r.registries.map((t) => `${t.full}${t.amount !== null ? ` ${money(t.amount)}` : ''}${t.inRegistry ? '' : ' (ไม่อยู่ในทะเบียน)'}`).join(', '),
     [pts ? 'ค่าใช้จ่ายของห้องที่เลือก' : 'ค่าใช้จ่ายทั้ง visit']: r.served ? costOf(r, pts) : null,
     'เรียกเก็บ (HOSxP)': r.uc_money,
+    'เก็บจากผู้ป่วย (01+03)': r.self_paid,
     'เรียกเก็บ (REP)': r.rep ? r.rep.claim_amount : null,
     'ได้รับ (REP)': r.rep ? r.rep.compensated : null,
     'ตั้งเบิก (กองทุน)': r.eligible ? r.his_fund_amount : null,
@@ -749,6 +757,7 @@ export async function exportPatients(opts) {
     'เหตุผลที่ไม่เข้าเกณฑ์': r.fund?.reason || null,
     'TRAN_ID': r.rep?.tran_id || null,
     'REP No.': r.rep?.rep_no || null,
+    'ไฟล์ REP': r.rep?.file_names || null,
     'โอนจริง (STM)': r.stm ? r.stm.total : null,
     'เลขที่ STM': r.stm?.docs || null,
     'งวด STM': r.stm?.stm_date ? thaiDay(r.stm.stm_date) : null,
@@ -756,7 +765,7 @@ export async function exportPatients(opts) {
     'ผลการแก้ไข / หมายเหตุ': '',
   }));
   const ws = XLSX.utils.json_to_sheet(data.length ? data : [{ 'ขั้นตอน': 'ไม่มีข้อมูล' }]);
-  ws['!cols'] = [24, 22, 10, 30, 50, 12, 11, 15, 22, 14, 22, 26, 26, 30, 14, 14, 14, 14, 14, 14, 40, 16, 12, 14, 36, 12, 12, 28].map((w) => ({ wch: w }));
+  ws['!cols'] = [24, 22, 10, 30, 50, 12, 11, 15, 22, 14, 22, 26, 26, 30, 14, 14, 14, 14, 14, 14, 40, 16, 12, 14, 36, 30, 12, 12, 28].map((w) => ({ wch: w }));
   ws['!autofilter'] = { ref: ws['!ref'] };
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, ws, 'รายชื่อคนไข้');

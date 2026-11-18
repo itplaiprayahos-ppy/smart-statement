@@ -17,7 +17,11 @@ import { optionalFeeConfig } from './settingsService.js';
 const AMOUNT_JOIN = env.amountSource === 'opitemrece' ? `
   LEFT JOIN (
     SELECT o.vn, SUM(COALESCE(o.sum_price, 0)) AS total,
-           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = ANY($3::text[])) AS claim
+           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = ANY($3::text[])) AS claim,
+           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = '01') AS p01,
+           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = '03') AS p03,
+           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = '00') AS p00,
+           SUM(COALESCE(o.sum_price, 0)) FILTER (WHERE o.paidst = '04') AS p04
     FROM opitemrece o
     WHERE o.vstdate BETWEEN $1 AND $2 AND o.vn IS NOT NULL AND o.vn <> ''
     GROUP BY o.vn
@@ -34,9 +38,15 @@ const OPD_SQL = `
          v.pdx,
          ${env.amountSource === 'opitemrece'
     ? `COALESCE(a.total, 0) AS income,
-         COALESCE(a.claim, 0) AS uc_money`
+         COALESCE(a.claim, 0) AS uc_money,
+         COALESCE(a.p01, 0) AS paid_self_claimable,
+         COALESCE(a.p03, 0) AS paid_self_other,
+         COALESCE(a.p00, 0) AS paid_unpaid,
+         COALESCE(a.p04, 0) AS paid_discount`
     : `COALESCE(v.income, 0)   AS income,
-         COALESCE(v.uc_money, 0) AS uc_money`}
+         COALESCE(v.uc_money, 0) AS uc_money,
+         NULL::numeric AS paid_self_claimable, NULL::numeric AS paid_self_other,
+         NULL::numeric AS paid_unpaid, NULL::numeric AS paid_discount`}
   FROM vn_stat v
   LEFT JOIN patient p ON p.hn = v.hn
   LEFT JOIN pttype  t ON t.pttype = v.pttype${AMOUNT_JOIN}
@@ -156,7 +166,8 @@ export async function listDepartments() {
 
 const ITEM_COLS = ['vn', 'icode', 'vstdate', 'qty', 'sum_price', 'item_name', 'source'];
 
-const COLS = ['vn', 'hn', 'cid', 'ptname', 'vstdate', 'pttype', 'pttype_name', 'hipdata_code', 'pdx', 'income', 'uc_money'];
+const COLS = ['vn', 'hn', 'cid', 'ptname', 'vstdate', 'pttype', 'pttype_name', 'hipdata_code', 'pdx', 'income', 'uc_money',
+  'paid_self_claimable', 'paid_self_other', 'paid_unpaid', 'paid_discount'];
 const CHUNK = 1000;
 
 export async function testHosxpConnection() {

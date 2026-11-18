@@ -52,6 +52,16 @@ export default function DashboardPage() {
   const [chartFund, setChartFund] = useState('');
 
   const range = useMemo(() => fiscalYearRange(fy), [fy]);
+  const [rev, setRev] = useState(null);
+
+  // ยอดเงินที่ทำได้ (ไม่ขึ้นกับ cache ของตัวชี้วัด โหลดแยก ถ้าพลาดไม่กระทบส่วนอื่น)
+  useEffect(() => {
+    let alive = true;
+    api.get('/dashboard/revenue', { params: range })
+      .then((r) => alive && setRev(r.data))
+      .catch(() => alive && setRev(null));
+    return () => { alive = false; };
+  }, [range]);
 
   useEffect(() => {
     let alive = true;
@@ -149,6 +159,62 @@ export default function DashboardPage() {
         <KpiCard label="ความครบถ้วนของข้อมูล" value={fmtRate(completeRate)} target={d.complete} level={kpiLevel(completeRate, d.complete)}
           sub={o ? ` ${int(o.complete)} / ${int(o.eligible)} visit` : ''} />
       </div>
+
+      {/* ---------- ยอดเงินที่ทำได้ ---------- */}
+      {rev && rev.months.length > 0 && (
+        <div className="panel">
+          <div className="panel-title">ยอดเงินที่ทำได้ (ปีงบ {fy})</div>
+          <div className="kpi-grid">
+            <KpiCard label="ยอดที่ทำได้รวม" value={money(rev.total.total)} sub="บาท ลูกหนี้สิทธิ + เก็บจากผู้ป่วย" />
+            <KpiCard label="ลูกหนี้สิทธิ (ส่งเบิก สปสช./กองทุน)" value={money(rev.total.debtor)}
+              sub={`บาท ได้รับแล้ว (REP) ${money(rev.total.received)}`} />
+            <KpiCard label="เก็บจากผู้ป่วย" value={money(rev.total.patient)}
+              sub={`บาท เบิกได้ (01) ${money(rev.total.selfClaimable)} · เบิกไม่ได้ (03) ${money(rev.total.selfOther)}`} />
+            <KpiCard label="ค้างชำระ (00)" value={money(rev.total.unpaid)} sub="บาท ยังไม่ได้ชำระ ไม่รวมในยอดที่ทำได้" />
+            <KpiCard label="ส่วนลดเงินสด (04)" value={money(rev.total.discount)} sub="บาท ส่วนลดที่ให้ ไม่รวมในยอดที่ทำได้" />
+          </div>
+          {rev.total.unsplit > 0 && (
+            <div className="alert alert-warning py-2 mt-3 mb-0" role="status">
+              มี {int(rev.total.unsplit)} visit ที่ยังไม่มียอดแยกตามประเภทการชำระ ให้ดึงข้อมูล HOSxP ใหม่ในหน้านำเข้า/ดึงข้อมูล
+            </div>
+          )}
+          <div className="table-wrap mt-3">
+            <table className="table table-sm data-table mb-0">
+              <thead>
+                <tr>
+                  <th>เดือน</th>
+                  <th className="num">visit</th>
+                  <th className="num">ลูกหนี้สิทธิ</th>
+                  <th className="num">เก็บจากผู้ป่วย</th>
+                  <th className="num">รวมที่ทำได้</th>
+                  <th className="num">ได้รับ (REP)</th>
+                  <th className="num">ค้างชำระ (00)</th>
+                  <th className="num">ส่วนลด (04)</th>
+                </tr>
+              </thead>
+              <tbody>
+                {rev.months.map((m) => (
+                  <tr key={m.month}>
+                    <td>{thaiMonth(m.month)}</td>
+                    <td className="num">{int(m.visits)}</td>
+                    <td className="num">{money(m.debtor)}</td>
+                    <td className="num">{money(m.patient)}</td>
+                    <td className="num"><strong>{money(m.total)}</strong></td>
+                    <td className="num">{money(m.received)}</td>
+                    <td className="num">{money(m.unpaid)}</td>
+                    <td className="num">{money(m.discount)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+          <p className="small muted mb-0 mt-2">
+            ยอดที่ทำได้ = ลูกหนี้สิทธิ (paidst 02) + เก็บจากผู้ป่วย (01 ชำระเองเบิกได้ + 03 ชำระเองเบิกไม่ได้) นับตามวันรับบริการ
+            ได้รับ (REP) คือยอดที่ สปสช. จ่ายตามไฟล์ REP ที่นำเข้า ใช้เทียบกับลูกหนี้สิทธิเท่านั้น (ไม่รวมเงินที่เก็บจากผู้ป่วย)
+            ค้างชำระ (00) และส่วนลดเงินสด (04) แสดงแยก ไม่รวมในยอดที่ทำได้
+          </p>
+        </div>
+      )}
 
       {/* ---------- ตัวชี้วัดรายกองทุน ---------- */}
       <div className="panel">

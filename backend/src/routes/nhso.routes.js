@@ -47,7 +47,7 @@ router.post('/sync', startLimiter, asyncHandler(async (req, res) => {
   let year = Number(req.body?.year);
   const inscl = String(req.body?.inscl || 'ucs').toLowerCase();
   if (!INSCLS[inscl]) throw new HttpError(400, 'สิทธิไม่ถูกต้อง');
-  if (type !== 'REP') throw new HttpError(400, 'ตอนนี้รองรับเฉพาะ REP (STM ยังไม่รองรับ)');
+  if (!['REP', 'STM'].includes(type)) throw new HttpError(400, 'ประเภทไฟล์ต้องเป็น REP หรือ STM');
   if (!Number.isInteger(month) || month < 1 || month > 12) throw new HttpError(400, 'เดือนต้องเป็นเลข 1–12');
   if (!Number.isInteger(year)) throw new HttpError(400, 'ปีไม่ถูกต้อง');
   if (year < 2400) year += 543; // รับทั้ง ค.ศ. และ พ.ศ.
@@ -76,12 +76,12 @@ router.post('/sync/:id/list', asyncHandler(async (req, res) => {
   if (year < 2550 || year > 2600) throw new HttpError(400, 'ปีไม่ถูกต้อง');
   let session;
   try {
-    session = await relistSession(req.params.id, req.user.id, { type: 'REP', inscl, month, year });
+    session = await relistSession(req.params.id, req.user.id, { type: req.body?.type === 'STM' ? 'STM' : 'REP', inscl, month, year });
   } catch (err) {
     if (err.status) throw new HttpError(err.status, err.message);
     throw err;
   }
-  await audit(req, 'nhso_sync_relist', { inscl, month, year });
+  await audit(req, 'nhso_sync_relist', { type: req.body?.type === 'STM' ? 'STM' : 'REP', inscl, month, year });
   res.status(202).json(session);
 }));
 
@@ -104,7 +104,8 @@ router.post('/sync/:id/import', asyncHandler(async (req, res) => {
     session = await startImport(req.params.id, {
       repNos,
       userId: req.user.id,
-      onFinish: (summary) => audit(req, 'nhso_import', { repNos, ...summary }),
+      force: req.body?.force === true,
+      onFinish: (summary) => audit(req, 'nhso_import', { repNos, force: req.body?.force === true, ...summary }),
     });
   } catch (err) {
     if (err.status) throw new HttpError(err.status, err.message);

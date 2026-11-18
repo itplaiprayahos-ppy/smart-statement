@@ -189,6 +189,89 @@ export function findFundColumns(columns, name) {
   return [];
 }
 
+const subKeysOf = (f) => (f.rep_subfunds || []).map((k) => String(k).trim().toUpperCase()).filter(Boolean);
+
+/**
+ * กติกาตรวจ "กองทุนย่อย" ก่อนนับยอดเข้ากองทุน (ใช้เมื่อไฟล์มีคอลัมน์ กองทุนย่อย)
+ * กองทุนที่ใช้คอลัมน์ยอดชุดเดียวกัน (กลุ่ม) และมีอย่างน้อยหนึ่งกองตั้งกองทุนย่อยไว้:
+ *   - กองที่ตั้งกองทุนย่อย  -> นับเฉพาะแถวที่กองทุนย่อยตรงตัวกับค่าที่ตั้งไว้ { match }
+ *   - กองที่ไม่ได้ตั้ง       -> นับเฉพาะแถวที่กองทุนย่อยไม่ตรงกับของกองอื่นในกลุ่ม (ส่วนที่เหลือ) { rest }
+ * กองที่ใช้คอลัมน์ไม่ซ้ำกับใคร และไม่ได้ตั้งกองทุนย่อย ไม่ถูกกรอง
+ * fundCols: { รหัสกองทุน: [ตัวระบุคอลัมน์ที่จับคู่ได้] }
+ */
+export function subfundRules(funds, fundCols) {
+  const groups = new Map();
+  for (const f of funds) {
+    if (!fundCols[f.code]) continue;
+    const sig = fundCols[f.code].map(String).sort().join('|');
+    if (!groups.has(sig)) groups.set(sig, []);
+    groups.get(sig).push(f);
+  }
+  const rules = {};
+  for (const list of groups.values()) {
+    const all = [...new Set(list.flatMap(subKeysOf))];
+    if (!all.length) continue;
+    for (const f of list) {
+      const ks = subKeysOf(f);
+      rules[f.code] = ks.length ? { match: ks } : { rest: all };
+    }
+  }
+  return rules;
+}
+
+/**
+ * แถวนี้ (กองทุนย่อยแยกเป็นรายค่า) นับเข้ากองทุนตามกติกาหรือไม่
+ * hasSubCol = ไฟล์นี้มีคอลัมน์ "กองทุนย่อย" หรือไม่ ไฟล์ที่ไม่มี (เช่น OFC / LGO) ตรวจกองทุนย่อยไม่ได้
+ *   กองทุนที่ตั้งกองทุนย่อยไว้จึงไม่รับยอดจากไฟล์นั้น (ไม่เช่นนั้นยอดในคอลัมน์ร่วม เช่น DRUG จะไหลเข้า HERB ทั้งที่ไม่ใช่)
+ */
+export const subfundAllowed = (rule, tokens, hasSubCol = true) => {
+  if (!rule) return true;
+  if (rule.match) return hasSubCol && rule.match.some((k) => tokens.includes(k));
+  return !hasSubCol || !rule.rest.some((k) => tokens.includes(k));
+};
+
+/**
+ * คำนวณ fund_amounts ใหม่จากข้อมูลต้นฉบับของแถว (raw = ชื่อคอลัมน์ -> ค่า) ตามการตั้งค่ากองทุนปัจจุบัน
+ * ใช้กติกาเดียวกับตอนนำเข้าไฟล์ (หาคอลัมน์ตาม stm_columns + กรองกองทุนย่อย) จึงไม่ต้องนำเข้าไฟล์ซ้ำ
+ * cache = Map ใช้ซ้ำข้ามแถวที่มีชุดคอลัมน์เหมือนกัน
+ * คืน { [code]: ยอด } เฉพาะกองทุนที่หาคอลัมน์เจอและมียอด; managed = รหัสกองทุนที่ระบบจัดการยอดเอง
+ */
+export function fundAmountsFromRaw(raw, funds, cache = new Map()) {
+  const labels = Object.keys(raw || {});
+  const sig = labels.join('\u0001');
+  let plan = cache.get(sig);
+  if (!plan) {
+    const columns = labels.map((label, index) => ({ index, label, key: norm(label), parts: splitPath(label) }));
+    const fundCols = {};
+    for (const f of funds) {
+      const matched = [];
+      for (const name of f.stm_columns || []) {
+        matched.push(...findFundColumns(columns, name).filter((c) => !matched.includes(c)));
+      }
+      if (matched.length) fundCols[f.code] = matched.map((c) => c.label);
+    }
+    const subCol = findFundColumns(columns, 'กองทุนย่อย')[0];
+    const fundSub = subfundRules(funds, fundCols);
+    plan = { fundCols, fundSub, subLabel: subCol?.label ?? null };
+    cache.set(sig, plan);
+  }
+  const subTokens = plan.subLabel ? String(text(raw[plan.subLabel]) ?? '').toUpperCase().split(',').map((t) => t.trim()).filter(Boolean) : [];
+  const amounts = {};
+  const failed = [];
+  for (const [code, cols] of Object.entries(plan.fundCols)) {
+    if (!subfundAllowed(plan.fundSub[code], subTokens, Boolean(plan.subLabel))) continue;
+    let sum = null;
+    let bad = false;
+    for (const label of cols) {
+      const m = parseMoney(raw[label]);
+      if (m.error) { bad = true; break; }
+      if (m.value !== null) sum = Math.round(((sum ?? 0) + m.value) * 100) / 100;
+    }
+    if (bad) failed.push(code); else if (sum !== null) amounts[code] = sum;
+  }
+  return { amounts, failed };
+}
+
 function buildColumnIndex(columns, mapping) {
   const index = {};
   const used = new Set();
@@ -294,8 +377,15 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
   }
 
   // เทียบชื่อชีตแบบไม่สนใจช่องว่าง/ตัวพิมพ์ และแจ้งเตือนถ้าไม่พบ
-  const wanted = norm(profile.sheet_name);
-  const sheetName = wanted ? wb.SheetNames.find((n) => norm(n) === wanted) : wb.SheetNames[0];
+  // sheet_name ระบุได้หลายแบบคั่นด้วย | (ลองตามลำดับ) และลงท้ายด้วย * = ชื่อขึ้นต้นด้วยข้อความนี้ (เช่น "รายละเอียด(ข้อมูลปกติ)*" ตรงกับ "รายละเอียด(ข้อมูลปกติ) 1 OP")
+  const wantedList = String(profile.sheet_name ?? '').split('|').map((x) => x.trim()).filter(Boolean);
+  let sheetName = wantedList.length ? null : wb.SheetNames[0];
+  for (const w of wantedList) {
+    const prefix = w.endsWith('*');
+    const key = norm(prefix ? w.slice(0, -1) : w);
+    sheetName = wb.SheetNames.find((n) => (prefix ? norm(n).startsWith(key) : norm(n) === key));
+    if (sheetName) break;
+  }
   if (!sheetName) {
     throw Object.assign(new Error(
       `ไม่พบชีต "${profile.sheet_name}" ในไฟล์ (ชีตที่มี: ${wb.SheetNames.join(', ')})`,
@@ -354,13 +444,7 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
 
   // กองทุนที่ใช้คอลัมน์ยอดร่วมกับกองทุนอื่น: นับยอดเฉพาะแถวที่คอลัมน์ "กองทุนย่อย" ตรงกับค่าที่ตั้งไว้
   const subCol = findFundColumns(columns, 'กองทุนย่อย')[0];
-  const fundSub = {};
-  if (subCol) {
-    for (const f of funds) {
-      const keys = (f.rep_subfunds || []).map((k) => String(k).trim().toUpperCase()).filter(Boolean);
-      if (keys.length && fundCols[f.code]) fundSub[f.code] = keys;
-    }
-  }
+  const fundSub = subfundRules(funds, fundCols);
 
   const stmInfo = isStm ? statementDocOf(rows, headerIdx, fileName) : null;
   const stmDoc = isStm ? stmInfo.doc : findStmDoc(rows, headerIdx, fileName);
@@ -410,6 +494,11 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
     // ตารางข้อมูลจบที่แถวว่างแถวแรกหลังเริ่มมีข้อมูล แถวต่อจากนั้นเป็นส่วนท้ายรายงาน ไม่อ่าน
     if (isBlank(row)) {
       if (started) {
+        // แถวว่างคั่นระหว่างกลุ่ม (เช่น คั่นแต่ละเลขที่ REP ในไฟล์ Statement UC) ถ้าแถวถัดไปที่ไม่ว่างยังเป็นข้อมูลคนไข้ (มีเลขบัตร 12-13 หลัก) ให้อ่านต่อ
+        let j = i + 1;
+        while (j < rows.length && isBlank(rows[j])) j += 1;
+        const nextPid = rows[j] && colIndex.pid !== undefined ? parsePid(rows[j][colIndex.pid]) : null;
+        if (nextPid && /^\d{12,13}$/.test(nextPid)) continue;
         const rest = rows.slice(i).map((r, k) => (isBlank(r) ? null : i + k + 1 + offset)).filter(Boolean);
         if (rest.length) {
           result.skipped.endedAtRow = rowNumber - 1;
@@ -466,9 +555,10 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
     if (isStm && !tranId) problems.push('ไม่มี TRAN_ID (ใช้เชื่อมกับ REP)');
 
     const fundAmounts = {};
-    const subValue = subCol ? String(text(row[subCol.index]) ?? '').toUpperCase() : '';
+    // กองทุนย่อยของแถว อาจมีหลายค่าคั่นด้วยจุลภาค (เช่น ANC,ANC_ULTRA) เทียบทีละค่าแบบตรงตัว ไม่ใช่มีคำอยู่ในข้อความ
+    const subTokens = subCol ? String(text(row[subCol.index]) ?? '').toUpperCase().split(',').map((t) => t.trim()).filter(Boolean) : [];
     for (const [code, idxs] of Object.entries(fundCols)) {
-      if (fundSub[code] && !fundSub[code].some((k) => subValue.includes(k))) continue; // ยอดของกองทุนย่อยอื่น
+      if (!subfundAllowed(fundSub[code], subTokens, Boolean(subCol))) continue; // ยอดของกองทุนย่อยอื่น (ตรวจกองทุนย่อยก่อนนับยอดเข้ากองทุน)
       let sum = null;
       for (const c of idxs) {
         const m = parseMoney(row[c]);

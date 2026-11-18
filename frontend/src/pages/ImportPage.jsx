@@ -245,7 +245,7 @@ export default function ImportPage() {
         </div>
       )}
 
-      {!isStm && <EclaimSync onImported={afterEclaimImport} />}
+      <EclaimSync key={fileType} type={isStm ? 'STM' : 'REP'} onImported={afterEclaimImport} />
 
       <div className="panel">
         <div className="row g-3 align-items-end">

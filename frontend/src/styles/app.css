@@ -730,13 +730,13 @@ button.cov-cell:hover { outline: 2px solid var(--cr-primary); outline-offset: 1p
 .av-money { background: var(--cr-surface); border: 1px solid var(--cr-line); border-radius: 0.8rem; padding: 0.7rem 0.9rem; margin-bottom: 0.75rem; }
 .av-mhead { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 0.3rem; font-size: 0.84rem; color: var(--cr-muted, #6b7775); margin-bottom: 0.5rem; }
 .av-mhead b { color: var(--cr-text, #1d2725); }
-.av-mgrid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 0.5rem; }
+.av-mgrid { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 0.5rem; }
 .av-mi { background: var(--cr-surface-head); border-radius: 0.6rem; padding: 0.45rem 0.6rem; min-width: 0; }
 .av-mi.grp { background: var(--cr-surface-tint); }
 .av-mi .l { font-size: 0.76rem; color: var(--cr-muted, #6b7775); }
 .av-mi .v { font-size: 1.05rem; font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .av-mi.paid .v { color: var(--st-matched); }
-@media (max-width: 1399.98px) { .av-mgrid { grid-template-columns: repeat(4, minmax(0, 1fr)); } }
+@media (max-width: 1399.98px) { .av-mgrid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 @media (max-width: 575.98px) { .av-mgrid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .trk-st .grey { margin-top: 0.35rem; font-size: 0.82rem; font-weight: 600; color: var(--cr-grey-ink); background: var(--cr-grey-bg); border-radius: 1rem; padding: 0.05rem 0.65rem; }
 @media (max-width: 767.98px) { .trk-st .grey { margin-top: 0; } }

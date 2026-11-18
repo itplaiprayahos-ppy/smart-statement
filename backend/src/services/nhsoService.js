@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import { db } from '../config/db.js';
-import { parseExcel } from './excelParser.js';
+import { normalizeStmDoc, parseExcel } from './excelParser.js';
 import { saveImport } from './importService.js';
 import { zipSync } from 'fflate';
 
@@ -21,14 +21,26 @@ const BROWSER_CHANNEL = process.env.NHSO_BROWSER_CHANNEL || 'msedge'; // msedge 
 const LOGIN_URL = `${BASE_URL}/webComponent/main/MainWebAction.do`;
 /** สิทธิที่รองรับ: key = ค่า maininscl ในลิงก์ e-Claim, code = รหัสใช้ตั้งชื่อไฟล์ zip (สิทธิอื่นนอกจาก ucs ยังไม่ได้ทดสอบกับของจริง) */
 export const INSCLS = {
-  ucs: { code: 'UC', label: 'สิทธิหลักประกันสุขภาพถ้วนหน้า' },
-  ofc: { code: 'OFC', label: 'สิทธิข้าราชการ' },
-  sss: { code: 'SSS', label: 'สิทธิประกันสังคม' },
-  lgo: { code: 'LGO', label: 'สิทธิกองทุนบุคลากรองค์การปกครองส่วนท้องถิ่น (อปท.)' }, // maininscl=lgo เดาตามรูปแบบลิงก์อื่น ยังไม่ยืนยัน
+  // stm: true = มีหน้ารายงานการเงิน (Statement/Invoice) ให้ดึงด้วย
+  ucs: { code: 'UC', label: 'สิทธิหลักประกันสุขภาพถ้วนหน้า', stm: true },
+  ofc: { code: 'OFC', label: 'สิทธิข้าราชการ', stm: true },
+  lgo: { code: 'LGO', label: 'สิทธิกองทุนบุคลากรองค์การปกครองส่วนท้องถิ่น (อปท.)', stm: true },
   bkk: { code: 'BKK', label: 'สิทธิเจ้าหน้าที่กรุงเทพมหานคร' },
   srt: { code: 'SRT', label: 'สิทธิเจ้าหน้าที่การรถไฟแห่งประเทศไทย' },
 };
-const repUrl = (inscl) => `${BASE_URL}/webComponent/validation/ValidationMainAction.do?maininscl=${inscl}`;
+/** type = REP (เมนูข้อมูลผลการตรวจสอบ REP) หรือ STM (เมนูรายงานการเงิน ข้อมูล Invoice = Statement) */
+const pageUrl = (type, inscl) => (type === 'STM'
+  ? (inscl === 'ucs'
+    ? `${BASE_URL}/webComponent/ucs/statementUCSAction.do` // UC: หน้า Statement แยกต่างหาก (ไฟล์ STM_11344_OPUCS256908_01)
+    : `${BASE_URL}/webComponent/finance_report/FinanceReportMainWebAction.do?maininscl=${inscl}`)
+  : `${BASE_URL}/webComponent/validation/ValidationMainAction.do?maininscl=${inscl}`);
+const TYPE_LABEL = { REP: 'REP', STM: 'Statement' };
+function checkTarget(type, inscl) {
+  const fail = (m) => Object.assign(new Error(m), { status: 400 });
+  if (!TYPE_LABEL[type]) throw fail('ประเภทไฟล์ไม่ถูกต้อง');
+  if (!INSCLS[inscl]) throw fail('สิทธิไม่ถูกต้อง');
+  if (type === 'STM' && !INSCLS[inscl].stm) throw fail('สิทธินี้ยังไม่รองรับการดึง Statement');
+}
 
 const LOGIN_TIMEOUT_MS = 5 * 60 * 1000; // รอสแกน ThaiD
 const minutesEnv = (name, def) => {
@@ -55,7 +67,7 @@ function publicView(s, verbose = false) {
   // ส่งเฉพาะที่หน้าจอใช้ ไม่ส่งลิงก์ดาวน์โหลด ชื่อผู้นำเข้า หมายเหตุ
   const files = (s.files || []).map((f) => ({
     repNo: f.repNo, sentAt: f.sentAt, fileName: f.fileName, type: f.type,
-    total: f.total, passed: f.passed, failed: f.failed, imported: f.imported, hasExcel: Boolean(f.excelUrl),
+    total: f.total, passed: f.passed, failed: f.failed, imported: f.imported, hasExcel: Boolean(f.excelUrl) || typeof f.clickDl === 'number',
   }));
   return {
     id: s.id,
@@ -113,8 +125,8 @@ export async function stopSession(id, ownerId) {
 }
 
 /** เริ่มเซสชัน: เปิดเบราว์เซอร์ที่หน้าล็อกอิน แล้วทำงานต่อเบื้องหลัง (ผู้เรียกโพลสถานะเอง) */
-export async function startSession({ type, month, year, ownerId, inscl = 'ucs' }) {
-  if (!INSCLS[inscl]) throw Object.assign(new Error('สิทธิไม่ถูกต้อง'), { status: 400 });
+export async function startSession({ type = 'REP', month, year, ownerId, inscl = 'ucs' }) {
+  checkTarget(type, inscl);
   if (current && ['starting', 'waiting_login', 'listing', 'importing'].includes(current.status)) {
     const err = new Error('มีเซสชันดึงไฟล์ที่กำลังทำงานอยู่ ปิดอันเดิมก่อน');
     err.status = 409;
@@ -154,26 +166,23 @@ export async function startSession({ type, month, year, ownerId, inscl = 'ucs' }
  */
 export async function relistSession(id, ownerId, { type = 'REP', inscl = 'ucs', month, year }) {
   const fail = (status, msg) => Object.assign(new Error(msg), { status });
-  if (!INSCLS[inscl]) throw fail(400, 'สิทธิไม่ถูกต้อง');
+  checkTarget(type, inscl);
   const s = current && current.id === id && owns(current, ownerId) ? current : null;
   if (!s || !s.browser || !s.context) throw fail(404, 'ไม่พบเซสชันที่ล็อกอินอยู่ (ต้องเริ่มใหม่และสแกน ThaiD)');
   if (!['ready', 'imported', 'error'].includes(s.status) || !s.page) throw fail(409, 'เซสชันยังไม่พร้อมดึงรายการใหม่');
 
   touch(s);
-  Object.assign(s, { type, inscl, month, year, status: 'listing', message: 'กำลังอ่านรายการไฟล์ REP', files: [], summary: null, importResults: null, downloads: null });
+  Object.assign(s, { type, inscl, month, year, status: 'listing', message: `กำลังอ่านรายการไฟล์ ${TYPE_LABEL[type]}`, files: [], summary: null, importResults: null, downloads: null });
   (async () => {
-    const page = s.page;
-    await page.goto(repUrl(inscl), { waitUntil: 'domcontentloaded', timeout: 60_000 });
     // เซสชันหมดอายุที่ฝั่ง e-Claim: หน้าจะเด้งกลับไปหน้าล็อกอิน (หาช่องเลือกเดือน/ปีไม่เจอ)
-    await selectMonthYear(page, month, year);
-    const parsed = await readTable(page);
+    const parsed = await loadListing(s.page, type, inscl, month, year);
     s.debug = parsed.debug;
     s.files = parsed.files;
     await markImported(s);
     s.status = s.files.length ? 'ready' : 'error';
     s.message = s.files.length
-      ? `พบ ${s.files.length} ไฟล์ (OP ใหม่ ${s.summary.newOp})`
-      : 'อ่านตารางไม่พบรายการ (เดือนนี้อาจไม่มีไฟล์ หรือเซสชัน e-Claim หมดอายุ ให้เริ่มใหม่และสแกน ThaiD)';
+      ? `พบ ${s.files.length} ไฟล์ (OP ใหม่ ${s.summary.newOp})${s.debug?.pages > 1 ? ` · อ่าน ${s.debug.pages} หน้า` : ''}`
+      : `อ่านตารางไม่พบรายการ (เดือนนี้อาจไม่มีไฟล์ หรือเซสชัน e-Claim หมดอายุ ให้เริ่มใหม่และสแกน ThaiD) ${debugHint(s.debug)}`;
   })().catch((err) => {
     s.status = 'error';
     s.message = `ดึงรายการไม่สำเร็จ: ${String(err.message || err).split('\n')[0]} (ถ้าเซสชัน e-Claim หมดอายุ ให้เริ่มใหม่และสแกน ThaiD)`;
@@ -226,43 +235,233 @@ async function run(s) {
 
   // 2) เปิดหน้า REP เลือกเดือน/ปี แล้วอ่านตาราง
   s.status = 'listing';
-  s.message = 'ล็อกอินแล้ว กำลังอ่านรายการไฟล์ REP';
+  s.message = `ล็อกอินแล้ว กำลังอ่านรายการไฟล์ ${TYPE_LABEL[s.type]}`;
   s.page = workPage;
-  await workPage.goto(repUrl(s.inscl), { waitUntil: 'domcontentloaded', timeout: 60_000 });
-  await selectMonthYear(workPage, s.month, s.year);
-  const parsed = await readTable(workPage);
+  const parsed = await loadListing(workPage, s.type, s.inscl, s.month, s.year);
   s.debug = parsed.debug;
   s.files = parsed.files;
 
   await markImported(s);
   s.status = s.files.length ? 'ready' : 'error';
   s.message = s.files.length
-    ? `พบ ${s.files.length} ไฟล์ (OP ใหม่ ${s.summary.newOp})`
-    : 'อ่านตารางไม่พบรายการ ดูรายละเอียดในช่อง debug (อาจเลือกเดือนไม่ได้หรือโครงสร้างหน้าเปลี่ยน)';
+    ? `พบ ${s.files.length} ไฟล์ (OP ใหม่ ${s.summary.newOp})${s.debug?.pages > 1 ? ` · อ่าน ${s.debug.pages} หน้า` : ''}`
+    : `อ่านตารางไม่พบรายการ (อาจเลือกเดือนไม่ได้หรือโครงสร้างหน้าเปลี่ยน) ${debugHint(s.debug)}`;
 }
 
-/** เลือกเดือน/ปีในฟอร์ม แล้วกด "แสดงข้อมูล" */
-async function selectMonthYear(page, month, year) {
-  const monthName = TH_MONTHS[month - 1];
-  const picked = await page.evaluate(({ monthName, year }) => {
-    const out = { month: false, year: false };
-    for (const sel of document.querySelectorAll('select')) {
-      const opts = [...sel.options];
-      const m = opts.findIndex((o) => o.text.trim() === monthName);
-      if (m >= 0) { sel.selectedIndex = m; sel.dispatchEvent(new Event('change', { bubbles: true })); out.month = true; continue; }
-      const y = opts.findIndex((o) => o.text.trim() === String(year) || o.value === String(year));
-      if (y >= 0) { sel.selectedIndex = y; sel.dispatchEvent(new Event('change', { bubbles: true })); out.year = true; }
-    }
-    return out;
-  }, { monthName, year });
-  if (!picked.month || !picked.year) throw new Error(`ไม่พบช่องเลือกเดือน/ปีในหน้า REP (month=${picked.month}, year=${picked.year})`);
+/** ข้อความช่วยตรวจตอนอ่านตารางไม่ได้ (ไม่มีข้อมูลผู้ป่วย): จำนวนตาราง หัวตาราง และแถวที่อ่านได้ */
+function debugHint(d) {
+  if (!d) return '';
+  const bits = [`ตาราง ${d.tables ?? '?'}`, `แถวที่อ่านได้ ${d.rows ?? 0}`];
+  if (d.headers) bits.push(`หัวตาราง: ${d.headers.join(' | ').slice(0, 200)}`);
+  return `[${bits.join(' · ')}]`;
+}
 
-  const btn = page.getByRole('button', { name: /แสดงข้อมูล/ }).first();
+/**
+ * เปิดหน้ารายการของสิทธิ/ประเภทที่เลือก เลือกเดือน/ปี แล้วอ่านตาราง
+ * UC Statement ใช้ปีงบประมาณ (ต.ค.–ธ.ค. ของปี พ.ศ. Y อยู่ในปีงบ Y+1) และปุ่ม "แสดงรายการ"
+ */
+async function loadListing(page, type, inscl, month, year) {
+  await page.goto(pageUrl(type, inscl), { waitUntil: 'domcontentloaded', timeout: 60_000 });
+  if (type === 'STM' && inscl === 'ucs') {
+    await selectUcFilters(page, month, month >= 10 ? year + 1 : year);
+    return readUcStatement(page);
+  }
+  await selectMonthYear(page, month, year);
+  return readAllPages(page, readTable);
+}
+
+/**
+ * อ่านรายการไฟล์ให้ครบทุกหน้า: ขยาย "Show N entries" เป็นค่ามากสุด แล้วถ้ายังมีปุ่มหน้าถัดไปให้กดอ่านต่อ
+ * (ตารางของ e-Claim แบ่งหน้า ถ้าอ่านแค่หน้าแรกไฟล์ส่วนที่เหลือจะหายไป) ไฟล์ซ้ำกันนับครั้งเดียว
+ */
+async function readAllPages(page, readFn) {
+  const expanded = await page.evaluate(() => {
+    const sel = document.querySelector('select[name$="_length"]');
+    if (!sel) return false;
+    const rank = (o) => (Number(o.value) === -1 ? 1e9 : Number(o.value) || 0);
+    const best = [...sel.options].sort((a, b) => rank(b) - rank(a))[0];
+    if (!best || sel.value === best.value) return false;
+    sel.value = best.value;
+    sel.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  });
+  if (expanded) await sleep(1500);
+
+  const key = (f) => f.fileName || f.repNo || f.stmDoc;
+  const merged = new Map();
+  let result = await readFn(page);
+  let pages = 1;
+  result.files.forEach((f) => merged.set(key(f), f));
+  while (pages < 60) {
+    // ปุ่มหน้าถัดไป: DataTables (.paginate_button.next) หรือปุ่ม/ลิงก์ข้อความ ถัดไป / Next / > / »
+    const clicked = await page.evaluate(() => {
+      const isOff = (el) => el.classList.contains('disabled') || el.getAttribute('aria-disabled') === 'true'
+        || el.hasAttribute('disabled') || el.closest('.disabled') !== null;
+      const cands = [...document.querySelectorAll('.paginate_button.next, a, button, li')];
+      const next = cands.find((el) => {
+        const t = (el.innerText || '').trim();
+        return (el.classList.contains('next') && el.classList.contains('paginate_button'))
+          || /^(ถัดไป|next|>|›|»|>>)$/i.test(t);
+      });
+      if (!next || isOff(next) || next.offsetParent === null) return false;
+      next.click();
+      return true;
+    });
+    if (!clicked) break;
+    await sleep(1200);
+    const more = await readFn(page);
+    const before = merged.size;
+    more.files.forEach((f) => { if (!merged.has(key(f))) merged.set(key(f), f); });
+    if (merged.size === before) break; // หน้าถัดไปไม่มีไฟล์ใหม่ (หรือปุ่มไม่เปลี่ยนหน้า) หยุดกันวนซ้ำ
+    pages += 1;
+  }
+  result = { files: [...merged.values()], debug: { ...result.debug, rows: merged.size, pages, expanded } };
+  return result;
+}
+
+/**
+ * เลือกตัวกรองของหน้า UC Statement ทีละช่อง: ปีงบประมาณ -> (รอรายการเดือนโหลด) -> เดือน -> ประเภทผู้ป่วยนอก -> แสดงรายการ
+ * ถ้าไม่พบตัวเลือก จะแจ้งรายการที่มีอยู่ในหน้าจริง เพื่อดูว่าผิดที่ปีงบ/เดือน/หรือหน้าไม่ใช่หน้าที่คาดไว้
+ */
+async function selectUcFilters(page, month, fiscalYear) {
+  const monthName = TH_MONTHS[month - 1];
+  await page.waitForSelector('select', { timeout: 20_000 }).catch(() => {});
+  // ตั้งค่า select ที่มีตัวเลือกตรงเงื่อนไข คืน { ok, selects } (selects = ตัวเลือกของทุกช่อง ใช้แจ้งผู้ใช้เมื่อไม่พบ)
+  const setOption = (wanted) => page.evaluate(({ kind, wanted }) => {
+    const norm = (t) => String(t).replace(/\s+/g, '').replace(/ฎ/g, 'ฏ'); // ไม่สนช่องว่างและการสะกด ฎ/ฏ ของ "กรกฎาคม"
+    const selects = [...document.querySelectorAll('select')];
+    const info = selects.map((sel) => [...sel.options].map((o) => o.text.trim()).filter(Boolean).slice(0, 15));
+    for (const sel of selects) {
+      const i = [...sel.options].findIndex((o) => (kind === 'regex' ? new RegExp(wanted, 'i').test(o.text) : kind === 'contains' ? o.text.includes(wanted) : norm(o.text) === norm(wanted) || o.value === wanted));
+      if (i >= 0) { sel.selectedIndex = i; sel.dispatchEvent(new Event('change', { bubbles: true })); return { ok: true, info }; }
+    }
+    return { ok: false, info };
+  }, wanted);
+  const fail = (what, r) => new Error(`ไม่พบ${what}ในหน้า Statement ของ e-Claim (ตัวเลือกที่มีในหน้า: ${JSON.stringify(r.info).slice(0, 300)} · ${page.url()})`);
+
+  const y = await setOption({ kind: 'equals', wanted: String(fiscalYear) });
+  if (!y.ok) throw fail(`ปีงบประมาณ ${fiscalYear}`, y);
+  await page.waitForLoadState('networkidle', { timeout: 10_000 }).catch(() => {});
+  await sleep(1500); // รายการเดือนอาจโหลดใหม่หลังเลือกปีงบ
+  let m = await setOption({ kind: 'equals', wanted: monthName });
+  if (!m.ok) { await sleep(2500); m = await setOption({ kind: 'equals', wanted: monthName }); }
+  if (!m.ok) throw fail(`เดือน ${monthName}`, m);
+  // หน้านี้ต้องเลือกครบ ปีงบประมาณ + เดือน + ประเภทผู้ป่วย ไม่เช่นนั้นไม่แสดงรายการ
+  const t = await setOption({ kind: 'regex', wanted: 'ผู้ป่วยนอก|\\bOP\\b|\\bOPD\\b' });
+  if (!t.ok) throw fail('ประเภทผู้ป่วยนอก', t);
+
+  const btn = page.getByRole('button', { name: /แสดงรายการ/ }).first();
   await Promise.all([
     page.waitForLoadState('domcontentloaded', { timeout: 60_000 }).catch(() => {}),
     btn.click({ timeout: 15_000 }),
   ]);
   await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+}
+
+/** เลือกเดือน/ปีในฟอร์ม แล้วกดปุ่มแสดงข้อมูล (outpatient = เลือกประเภทผู้ป่วยนอกด้วย ถ้ามีช่องนี้) */
+async function selectMonthYear(page, month, year, { button = /แสดงข้อมูล/, outpatient = false } = {}) {
+  const monthName = TH_MONTHS[month - 1];
+  const picked = await page.evaluate(({ monthName, year, outpatient }) => {
+    const out = { month: false, year: false, opts: [...document.querySelectorAll('select')].map((s) => [...s.options].map((o) => o.text.trim()).filter(Boolean).slice(0, 14)) };
+    for (const sel of document.querySelectorAll('select')) {
+      const opts = [...sel.options];
+      if (outpatient) {
+        const op = opts.findIndex((o) => /ผู้ป่วยนอก/.test(o.text));
+        if (op >= 0) { sel.selectedIndex = op; sel.dispatchEvent(new Event('change', { bubbles: true })); continue; }
+      }
+      // เทียบชื่อเดือนแบบไม่สนช่องว่างและการสะกด ฎ/ฏ (บางหน้าของ e-Claim สะกด "กรกฏาคม")
+      const norm = (t) => String(t).replace(/\s+/g, '').replace(/ฎ/g, 'ฏ');
+      const m = opts.findIndex((o) => norm(o.text) === norm(monthName));
+      if (m >= 0) { sel.selectedIndex = m; sel.dispatchEvent(new Event('change', { bubbles: true })); out.month = true; continue; }
+      const y = opts.findIndex((o) => o.text.trim() === String(year) || o.value === String(year));
+      if (y >= 0) { sel.selectedIndex = y; sel.dispatchEvent(new Event('change', { bubbles: true })); out.year = true; }
+    }
+    return out;
+  }, { monthName, year, outpatient });
+  if (!picked.month || !picked.year) throw new Error(`ไม่พบช่องเลือกเดือน/ปีในหน้า e-Claim (month=${picked.month}, year=${picked.year}) ต้องการ ${monthName} ${year} · ตัวเลือกที่มีในหน้า: ${JSON.stringify(picked.opts).slice(0, 300)}`);
+
+  const btn = page.getByRole('button', { name: button }).first();
+  await Promise.all([
+    page.waitForLoadState('domcontentloaded', { timeout: 60_000 }).catch(() => {}),
+    btn.click({ timeout: 15_000 }),
+  ]);
+  await page.waitForLoadState('networkidle', { timeout: 30_000 }).catch(() => {});
+}
+
+/**
+ * อ่านตาราง UC Statement (หน้า statementUCSAction.do, DataTables)
+ * คอลัมน์: เลขงวด · วันที่ออก Statement · เดือนที่ให้บริการ · ประเภท · Stmt period · วันที่ส่ง · เลขที่ Statement ·
+ *   รหัสหน่วยบริการ · Download Statement · Download โดย สปสช.ส่วนกลาง · ...
+ * หาคอลัมน์จากชื่อหัวตาราง (หน้านี้หัวตารางชั้นเดียว) ใช้คอลัมน์ Download Statement เท่านั้น
+ */
+async function readUcStatement(page) {
+  // รอให้ตารางโหลดผลจริง (มีแถวข้อมูล หรือขึ้น No data) ไม่ใช่แค่มีหัวตาราง
+  await page.waitForFunction(() => {
+    const list = [...document.querySelectorAll('table')];
+    return list.some((t) => {
+      const rows = [...(t.tBodies[0]?.rows || [])];
+      return rows.some((r) => r.cells.length > 5 && /Statement|OPUCS|OP_/i.test(r.innerText)) || /No data available|ไม่พบข้อมูล|ไม่มีข้อมูล/i.test(t.tBodies[0]?.innerText || '');
+    });
+  }, null, { timeout: 30_000 }).catch(() => {});
+  // ขยาย "Show N entries" ให้เห็นทุกแถวในหน้าเดียว
+  await page.evaluate(() => {
+    const sel = document.querySelector('select[name$="_length"]');
+    if (!sel) return;
+    const rank = (o) => (Number(o.value) === -1 ? 1e9 : Number(o.value) || 0);
+    const best = [...sel.options].sort((a, b) => rank(b) - rank(a))[0];
+    if (best) { sel.value = best.value; sel.dispatchEvent(new Event('change', { bubbles: true })); }
+  });
+  await sleep(1500);
+  return page.evaluate(() => {
+    const clean = (t) => (t || '').replace(/\s+/g, ' ').trim();
+    const debug = { tables: document.querySelectorAll('table').length, rows: 0, headers: null, sampleCells: null };
+    // หัวตารางอาจอยู่คนละ <table> กับแถวข้อมูล (DataTables แบบเลื่อน) จึงหาหัวตารางจากตารางใดก็ได้ที่มีหัวนี้ แล้วอ่านแถวจากตารางที่มีข้อมูลมากที่สุด
+    const all = [...document.querySelectorAll('table')];
+    const withHead = all.filter((t) => /เลขที่\s*Statement/.test(t.querySelector('thead')?.innerText || ''));
+    if (!withHead.length) return { files: [], debug };
+    const dataRows = (t) => [...(t.tBodies[0]?.rows || [])].filter((r) => r.cells.length > 5);
+    const table = [...withHead, ...all].sort((a, b) => dataRows(b).length - dataRows(a).length)[0];
+    const headers = [...withHead[0].querySelectorAll('thead th')].map((th) => clean(th.innerText));
+    debug.headers = headers;
+    const col = (re) => headers.findIndex((h) => re.test(h));
+    const iNo = col(/เลขที่\s*Statement/); const iIssued = col(/วันที่ออก/); const iKind = col(/^ประเภท$/);
+    const iPeriod = col(/Stmt\s*period/i); const iHcode = col(/รหัสหน่วยบริการ/); const iDl = col(/^Download\s*Statement/i);
+    const files = [];
+    for (const r of table.tBodies[0]?.rows || []) {
+      const cells = [...r.cells];
+      if (iNo < 0 || cells.length <= Math.max(iNo, iDl)) continue; // แถว "No data available" (มีเซลล์เดียว)
+      const texts = cells.map((c) => clean(c.innerText));
+      const no = texts[iNo];
+      if (!no) continue;
+      if (!debug.sampleCells) debug.sampleCells = texts.map((t) => t.slice(0, 40));
+      const a = iDl >= 0 ? cells[iDl]?.querySelector('a') : null;
+      const href = a?.href || '';
+      // ลิงก์ที่มี onclick (เช่น downloadBill(...)) ตัวดาวน์โหลดจริงอยู่ใน JavaScript ของหน้า href ชี้กลับหน้ารายการเอง ต้องคลิกปุ่ม ห้ามโหลดตาม href
+      const direct = /^https?:\/\//i.test(href) && !/#$/.test(href) && !a?.getAttribute('onclick');
+      // ข้อมูลช่วยตรวจลิงก์ดาวน์โหลด: เส้นทาง + ชื่อพารามิเตอร์ (ไม่เก็บค่า) + onclick ช่วงต้น
+      let linkInfo = '';
+      if (a) {
+        try { const u = new URL(href); linkInfo = u.pathname + (u.search ? '?' + [...u.searchParams.keys()].join('&') : ''); } catch { linkInfo = href.slice(0, 40); }
+        const oc = a.getAttribute('onclick');
+        if (oc) linkInfo += ' onclick:' + oc.replace(/\d{4,}/g, '#').slice(0, 80);
+        if (a.target) linkInfo += ' target=' + a.target;
+      }
+      const period = texts[iPeriod] || '';
+      const kind = texts[iKind] || '';
+      files.push({
+        repNo: no, stmDoc: no, sentAt: texts[iIssued] || '', hcode: texts[iHcode] || '',
+        fileName: 'STM_' + no,
+        type: /_OP_/i.test(period) || /นอก/.test(kind) ? 'OP' : (/_IP_/i.test(period) || /ใน/.test(kind) ? 'IP' : null),
+        total: null, passed: null, failed: null, importType: kind, checkedAt: '', importer: '', note: '',
+        excelUrl: a && direct ? href : null,
+        clickDl: a && !direct ? iDl : null, // ลิงก์ไม่ใช่ URL ตรง ๆ ให้คลิกในหน้าเพื่อดาวน์โหลด (เก็บเลขคอลัมน์)
+        repFileUrl: null,
+        linkInfo,
+      });
+    }
+    debug.rows = files.length;
+    return { files, debug };
+  });
 }
 
 /**
@@ -327,13 +526,20 @@ async function readTable(page) {
  * (ค่า rep_no ในไฟล์อาจมีคำนำหน้า/ต่อท้าย จึงเทียบแบบ "มีเลขนั้นอยู่ในค่า")
  */
 async function markImported(s) {
-  const { rows: repRows } = await db.query('SELECT DISTINCT rep_no FROM nhso_lines WHERE rep_no IS NOT NULL');
+  const isStm = s.type === 'STM';
+  // Statement: เลขที่เอกสาร (stm_doc) ในข้อมูลที่นำเข้าคือชื่อไฟล์ .ecd (ไม่มีนามสกุล) ใช้เทียบ ส่วน REP เทียบเลขที่ REP
+  const { rows: repRows } = await db.query(isStm
+    ? "SELECT DISTINCT stm_doc AS rep_no FROM stm_lines WHERE stm_doc IS NOT NULL"
+    : 'SELECT DISTINCT rep_no FROM nhso_lines WHERE rep_no IS NOT NULL');
   const repList = repRows.map((r) => String(r.rep_no));
-  const { rows: batchRows } = await db.query("SELECT file_name FROM import_batches WHERE file_type = 'REP'");
+  const { rows: batchRows } = await db.query('SELECT file_name FROM import_batches WHERE file_type = $1', [isStm ? 'STM' : 'REP']);
   const batchNames = batchRows.map((r) => String(r.file_name).toLowerCase());
   const baseOf = (f) => String(f.fileName).replace(/\.ecd$/i, '').toLowerCase();
   s.files.forEach((f) => {
-    const byRep = Boolean(f.repNo) && repList.some((h) => h === f.repNo || h.includes(f.repNo) || (h.length >= 6 && f.repNo.includes(h)));
+    const stmKey = isStm ? normalizeStmDoc(f.stmDoc || f.fileName) : null; // UC: OPUCS256908-01
+    const byRep = isStm
+      ? repList.some((h) => String(h).toLowerCase() === baseOf(f) || (stmKey && normalizeStmDoc(h) === stmKey))
+      : Boolean(f.repNo) && repList.some((h) => h === f.repNo || h.includes(f.repNo) || (h.length >= 6 && f.repNo.includes(h)));
     const byName = batchNames.some((n) => n.includes(baseOf(f)));
     f.imported = byRep || byName;
   });
@@ -347,13 +553,14 @@ async function markImported(s) {
   };
 }
 
-/** รูปแบบไฟล์ REP ที่ใช้อ่านไฟล์จาก e-Claim (ค่าเริ่มต้น "e-Claim REP OPD") */
-async function loadRepProfile() {
+/** รูปแบบไฟล์ที่ใช้อ่านไฟล์จาก e-Claim: REP ค่าเริ่มต้น "e-Claim REP OPD" · STM เลือกตามสิทธิ (ชื่อรูปแบบมีรหัสสิทธิ เช่น "Statement UC", "Statement OFC") ถ้าไม่มีใช้ตัวแรกที่เปิดใช้งาน */
+async function loadProfile(type, inscl) {
   const { rows } = await db.query(
-    `SELECT * FROM column_mappings WHERE file_type = 'REP' AND is_active
-     ORDER BY (name ILIKE '%REP OPD%') DESC, id LIMIT 1`,
+    `SELECT * FROM column_mappings WHERE file_type = $1 AND is_active
+     ORDER BY (name ILIKE '%REP OPD%') DESC, (name ILIKE $2) DESC, id LIMIT 1`,
+    [type === 'STM' ? 'STM' : 'REP', `% ${INSCLS[inscl]?.code || 'UC'} %`],
   );
-  if (!rows[0]) throw new Error('ไม่พบรูปแบบไฟล์ REP ที่ใช้งานอยู่ (ตั้งค่าที่เมนู "รูปแบบไฟล์ Excel")');
+  if (!rows[0]) throw new Error(`ไม่พบรูปแบบไฟล์ ${TYPE_LABEL[type] || 'REP'} ที่ใช้งานอยู่ (ตั้งค่าที่เมนู "รูปแบบไฟล์ Excel")`);
   return rows[0];
 }
 
@@ -380,22 +587,78 @@ export function zipDownloads(id, ownerId) {
 
 /** ดาวน์โหลดไฟล์ Excel ผ่านเซสชันที่ล็อกอินอยู่ (อยู่ในหน่วยความจำ ไม่เขียนลงดิสก์) */
 async function downloadExcel(s, f) {
-  if (new URL(f.excelUrl).origin !== EXCEL_ORIGIN) throw new Error('ลิงก์ดาวน์โหลดไม่ได้อยู่ในโดเมน e-Claim จึงไม่ดาวน์โหลด');
-  const resp = await s.context.request.get(f.excelUrl, { timeout: 90_000, maxRedirects: 3 });
-  if (!resp.ok()) throw new Error(`ดาวน์โหลดไม่ได้ (HTTP ${resp.status()})`);
-  if (new URL(resp.url()).origin !== EXCEL_ORIGIN) throw new Error('ถูกส่งต่อไปโดเมนอื่น จึงยกเลิกการดาวน์โหลด');
-  const buffer = await resp.body();
+  let buffer;
+  let named = null;
+  let mode = '';
+  if (f.excelUrl) {
+    if (new URL(f.excelUrl).origin !== EXCEL_ORIGIN) throw new Error('ลิงก์ดาวน์โหลดไม่ได้อยู่ในโดเมน e-Claim จึงไม่ดาวน์โหลด');
+    const resp = await s.context.request.get(f.excelUrl, { timeout: 90_000, maxRedirects: 3 });
+    if (!resp.ok()) throw new Error(`ดาวน์โหลดไม่ได้ (HTTP ${resp.status()})`);
+    if (new URL(resp.url()).origin !== EXCEL_ORIGIN) throw new Error('ถูกส่งต่อไปโดเมนอื่น จึงยกเลิกการดาวน์โหลด');
+    buffer = await resp.body();
+    const cd = resp.headers()['content-disposition'] || '';
+    named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd)?.[1] || null;
+    mode = 'ลิงก์ตรง';
+  } else if (typeof f.clickDl === 'number' && s.page) {
+    // UC Statement: ลิงก์ Download ไม่ใช่ URL ตรง ๆ คลิกในหน้ารายการแล้วรับไฟล์ที่เบราว์เซอร์ดาวน์โหลด (อยู่ในหน่วยความจำ)
+    // สั่งคลิกผ่าน DOM ของหน้าโดยตรง (ไม่ขึ้นกับว่าปุ่มมองเห็น/ถูกบัง/อยู่ในตารางเลื่อนแนวนอนหรือไม่ ซึ่งเคยทำให้ locator.click หมดเวลา)
+    const dlPromise = s.page.waitForEvent('download', { timeout: 90_000 });
+    dlPromise.catch(() => {});
+    const clicked = await s.page.evaluate(({ no, col }) => {
+      const anchors = [...document.querySelectorAll('a')].filter((a) => /downloadBill/i.test(a.getAttribute('onclick') || ''));
+      let a = anchors.find((x) => (x.getAttribute('onclick') || '').includes(no));
+      if (!a) {
+        const row = [...document.querySelectorAll('tr')].find((r) => (r.innerText || '').includes(no) && r.cells.length > col);
+        a = row?.cells[col]?.querySelector('a') || null;
+      }
+      if (!a) return { ok: false, anchors: anchors.length };
+      a.click();
+      return { ok: true };
+    }, { no: f.repNo, col: f.clickDl });
+    if (!clicked.ok) {
+      throw new Error(`ไม่พบปุ่มดาวน์โหลดของ ${f.repNo} ในหน้ารายการ (พบปุ่มดาวน์โหลดในหน้า ${clicked.anchors} ปุ่ม · หน้าปัจจุบัน ${s.page.url()}) ให้กด "ดึงรายการใหม่" แล้วลองอีกครั้ง`);
+    }
+    const download = await dlPromise.catch(() => {
+      throw new Error('คลิกปุ่มดาวน์โหลดแล้ว แต่หน้าไม่ส่งไฟล์กลับมาภายใน 90 วินาที (เซสชันอาจหมดอายุ ให้เริ่มใหม่และสแกน ThaiD)');
+    });
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of await download.createReadStream()) {
+      size += chunk.length;
+      if (size > MAX_DOWNLOAD_BYTES) { await download.cancel().catch(() => {}); throw new Error('ไฟล์ใหญ่เกิน 30 MB'); }
+      chunks.push(chunk);
+    }
+    buffer = Buffer.concat(chunks);
+    // เบราว์เซอร์ที่ควบคุมด้วย Playwright เก็บไฟล์ในโฟลเดอร์ชั่วคราวโดยตั้งชื่อเป็นรหัส (GUID) ไม่มีนามสกุล
+    // ถ้าเว็บไม่ส่งชื่อไฟล์มา ชื่อที่ได้ก็เป็นรหัสนั้น จึงใช้เฉพาะชื่อที่มีนามสกุลจริง ไม่เช่นนั้นใช้ชื่อจากรายการ (STM_<เลขที่ Statement>)
+    const suggested = download.suggestedFilename() || '';
+    named = /\.[A-Za-z0-9]{2,5}$/.test(suggested) ? suggested : null;
+    mode = 'คลิกปุ่ม';
+  } else {
+    throw new Error('ไม่พบลิงก์ดาวน์โหลดของไฟล์นี้');
+  }
   if (buffer.length > MAX_DOWNLOAD_BYTES) throw new Error('ไฟล์ใหญ่เกิน 30 MB');
   const head = buffer.subarray(0, 4);
   const isZip = head[0] === 0x50 && head[1] === 0x4b; // .xlsx
   const isOle = head[0] === 0xd0 && head[1] === 0xcf; // .xls
   if (!isZip && !isOle) {
-    throw new Error('ได้ไฟล์ที่ไม่ใช่ Excel (เซสชันอาจหมดอายุ ให้เริ่มดึงใหม่และสแกน ThaiD อีกครั้ง)');
+    // บอกชนิดไฟล์ที่ได้จริง (ไม่แสดงเนื้อหา) เพื่อดูว่าปุ่มดาวน์โหลดนี้ให้อะไร หรือเซสชันหมดอายุแล้วได้หน้าเว็บมาแทน
+    const head8 = buffer.subarray(0, 8);
+    const txt = buffer.subarray(0, 300).toString('utf8').trimStart().toLowerCase();
+    const isHtml = /^<(!doctype|html|head|body)/.test(txt);
+    const guess = txt.startsWith('%pdf') ? 'PDF' : isHtml ? 'หน้าเว็บ HTML' : txt.startsWith('<?xml') ? 'XML' : /^[\x20-\x7e฀-๿\s]+$/.test(txt) ? 'ข้อความ/CSV' : 'ไม่ทราบชนิด';
+    // หน้าเว็บ: บอกชื่อหน้า (title) กับข้อความต้นหน้าสั้น ๆ เพื่อดูว่าเป็นหน้าอะไร (เช่น หน้าล็อกอิน / หน้าแจ้งข้อผิดพลาด) ข้อมูลในไฟล์ Excel ไม่เกี่ยว
+    let page = '';
+    if (isHtml) {
+      const html = buffer.subarray(0, 60_000).toString('utf8');
+      const title = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html)?.[1]?.replace(/\s+/g, ' ').trim().slice(0, 80);
+      const body = html.replace(/<(script|style)[\s\S]*?<\/\1>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 140);
+      page = ` · หน้าเว็บ: ${title ? `“${title}” ` : ''}ข้อความต้นหน้า: ${body}`;
+    }
+    throw new Error(`ได้ไฟล์ที่ไม่ใช่ Excel: ${guess} (${buffer.length} ไบต์, ไบต์แรก ${head8.toString('hex')}${named ? `, ชื่อ ${named}` : ''}) วิธีโหลด: ${mode}${f.linkInfo ? ` · ลิงก์: ${f.linkInfo}` : ''}${page}`);
   }
-  const cd = resp.headers()['content-disposition'] || '';
-  const named = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(cd)?.[1];
   const base = String(f.fileName).replace(/\.ecd$/i, '');
-  let fileName = `rep_${base}${isZip ? '.xlsx' : '.xls'}`;
+  let fileName = `${f.stmDoc ? '' : 'rep_'}${base}${isZip ? '.xlsx' : '.xls'}`;
   if (named) {
     try { fileName = decodeURIComponent(named); } catch { fileName = named; }
   }
@@ -406,7 +669,7 @@ async function downloadExcel(s, f) {
  * ดาวน์โหลดและนำเข้าไฟล์ที่เลือก (เฉพาะ OP ที่ยังไม่นำเข้า) ทีละไฟล์ แล้วรายงานผลรายไฟล์
  * ทำงานเบื้องหลัง ผู้เรียกโพลสถานะจาก getSession (status: importing -> imported)
  */
-export async function startImport(id, { repNos, userId, onFinish }) {
+export async function startImport(id, { repNos, userId, onFinish, force = false }) {
   const s = current && current.id === id && owns(current, userId ?? undefined) ? current : null;
   const fail = (status, msg) => { const e = new Error(msg); e.status = status; return e; };
   if (!s) throw fail(404, 'ไม่พบเซสชัน (อาจถูกปิดแล้ว)');
@@ -415,7 +678,7 @@ export async function startImport(id, { repNos, userId, onFinish }) {
   const targets = s.files.filter((f) => want.has(f.repNo));
   const notFound = [...want].filter((no) => !targets.some((f) => f.repNo === no));
   if (notFound.length) throw fail(400, `ไม่พบเลขที่ REP ในรายการ: ${notFound.join(', ')}`);
-  const bad = targets.filter((f) => f.type !== 'OP' || !f.excelUrl);
+  const bad = targets.filter((f) => f.type !== 'OP' || !(f.excelUrl || typeof f.clickDl === 'number'));
   if (bad.length) throw fail(400, `นำเข้าได้เฉพาะไฟล์ OP ที่มีลิงก์ Excel: ${bad.map((f) => f.repNo).join(', ')}`);
 
   touch(s);
@@ -424,8 +687,10 @@ export async function startImport(id, { repNos, userId, onFinish }) {
   s.message = `กำลังนำเข้า 0/${targets.length} ไฟล์`;
 
   (async () => {
-    const profile = await loadRepProfile();
-    const { rows: funds } = await db.query('SELECT code, stm_columns, rep_subfunds FROM funds WHERE is_active ORDER BY sort_order, code');
+    const profile = await loadProfile(s.type, s.inscl);
+    // Statement ไม่แยกยอดรายกองทุน (เหมือนหน้านำเข้าไฟล์)
+    const { rows: funds } = s.type === 'STM' ? { rows: [] }
+      : await db.query('SELECT code, stm_columns, rep_subfunds FROM funds WHERE is_active ORDER BY sort_order, code');
     let failStreak = 0;
     s.downloads = [];
     let savedBytes = 0;
@@ -448,13 +713,14 @@ export async function startImport(id, { repNos, userId, onFinish }) {
       try {
         // ตรวจซ้ำก่อนนำเข้า กันนำเข้าซ้ำถ้ามีคนนำเข้าไฟล์เดียวกันไปแล้ว
         if (i === 0 || !pending) await markImported(s);
-        if (f.imported) { r.state = 'skipped'; r.message = 'นำเข้าแล้ว'; pending = null; continue; }
+        // force = ผู้ใช้สั่งนำเข้าซ้ำ: รายการเดิมถูกอัปเดตตาม TRAN_ID/เลขเอกสาร ไม่เพิ่มซ้ำ
+        if (f.imported && !force) { r.state = 'skipped'; r.message = 'นำเข้าแล้ว'; pending = null; continue; }
         r.state = 'downloading';
         const current_ = pending || startDownload(i);
         pending = null;
         const { buffer, fileName } = await current_;
-        if (i + 1 < targets.length && !targets[i + 1].imported) pending = startDownload(i + 1);
-        if (savedBytes + buffer.length <= MAX_KEEP_BYTES) {
+        if (i + 1 < targets.length && (force || !targets[i + 1].imported)) pending = startDownload(i + 1);
+        if (s.downloads && savedBytes + buffer.length <= MAX_KEEP_BYTES) {
           s.downloads.push({ fileName, buffer });
           savedBytes += buffer.length;
         }

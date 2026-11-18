@@ -2,7 +2,7 @@ import { Router } from 'express';
 import { db } from '../config/db.js';
 import { asyncHandler } from '../utils/http.js';
 import { audit } from '../utils/audit.js';
-import { fundKpis } from '../services/dashboardService.js';
+import { fundKpis, revenueSummary } from '../services/dashboardService.js';
 import { readDateRange } from './his.routes.js';
 
 const router = Router();
@@ -31,6 +31,14 @@ router.get('/kpi', asyncHandler(async (req, res) => {
   const range = readDateRange(req.query);
   const data = await fundKpis(range);
   if (!data.cached) await audit(req, 'dashboard_kpi', range);
+  res.json(data);
+}));
+
+/** ยอดเงินที่ทำได้ (ลูกหนี้สิทธิ + เก็บจากผู้ป่วย) รายเดือน เป็นยอดรวม ไม่มีข้อมูลรายคนไข้ ผู้บริหารเข้าถึงได้ */
+router.get('/revenue', asyncHandler(async (req, res) => {
+  const range = readDateRange(req.query);
+  const data = await revenueSummary(range);
+  await audit(req, 'dashboard_revenue', range);
   res.json(data);
 }));
 

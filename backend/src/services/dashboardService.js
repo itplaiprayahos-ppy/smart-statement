@@ -100,3 +100,55 @@ export async function fundKpis({ dateFrom, dateTo }) {
   if (cache.size > 20) cache.delete(cache.keys().next().value);
   return data;
 }
+
+/**
+ * ยอดเงินที่ทำได้ รายเดือน (ตามวันรับบริการ) แบ่งตามแหล่งเงิน
+ *  ลูกหนี้สิทธิ   = uc_money (paidst ใน HOSXP_CLAIM_PAIDST ค่าเริ่มต้น 02) เงินมาจาก สปสช./กองทุน
+ *  เก็บจากผู้ป่วย = 01 ชำระเองเบิกได้ + 03 ชำระเองเบิกไม่ได้ (ผู้ป่วยเบิกเอง ไม่นับเป็นการเบิกของโรงพยาบาล)
+ *  แสดงแยก (ไม่รวมในยอดที่ทำได้): 00 ค้างชำระ, 04 ส่วนลดเงินสด
+ *  ได้รับ (REP) = ผลรวมยอดชดเชยจาก REP ทุกรอบ ใช้เทียบกับลูกหนี้สิทธิ
+ *  visit ที่ดึงมาก่อนมีคอลัมน์แยก paidst (ค่า NULL) นับเป็น unsplit ต้องดึง HOSxP ใหม่
+ */
+export async function revenueSummary({ dateFrom, dateTo }) {
+  const p = [dateFrom, dateTo];
+  const [{ rows: visits }, { rows: rep }] = await Promise.all([
+    db.query(`
+      SELECT to_char(vstdate, 'YYYY-MM') AS month,
+             COUNT(*)::int AS visits,
+             COUNT(*) FILTER (WHERE paid_self_claimable IS NULL)::int AS unsplit,
+             COALESCE(SUM(income), 0) AS income,
+             COALESCE(SUM(uc_money), 0) AS debtor,
+             COALESCE(SUM(paid_self_claimable), 0) AS self_claimable,
+             COALESCE(SUM(paid_self_other), 0) AS self_other,
+             COALESCE(SUM(paid_unpaid), 0) AS unpaid,
+             COALESCE(SUM(paid_discount), 0) AS discount
+      FROM his_opd_visits WHERE vstdate BETWEEN $1 AND $2
+      GROUP BY 1 ORDER BY 1`, p),
+    db.query(`
+      SELECT to_char(service_date, 'YYYY-MM') AS month, COALESCE(SUM(compensated), 0) AS received
+      FROM nhso_lines WHERE claim_type = 'OPD' AND service_date BETWEEN $1 AND $2
+      GROUP BY 1`, p),
+  ]);
+  const recv = new Map(rep.map((r) => [r.month, Number(r.received)]));
+  const months = visits.map((v) => {
+    const debtor = Number(v.debtor);
+    const patient = Number(v.self_claimable) + Number(v.self_other);
+    return {
+      month: v.month, visits: v.visits, unsplit: v.unsplit,
+      debtor, patient, total: debtor + patient,
+      selfClaimable: Number(v.self_claimable), selfOther: Number(v.self_other),
+      unpaid: Number(v.unpaid), discount: Number(v.discount),
+      received: recv.get(v.month) ?? 0,
+    };
+  });
+  const sum = (k) => months.reduce((a, m) => a + m[k], 0);
+  return {
+    dateFrom, dateTo, months,
+    total: {
+      visits: sum('visits'), unsplit: sum('unsplit'), debtor: sum('debtor'), patient: sum('patient'), total: sum('total'),
+      selfClaimable: sum('selfClaimable'), selfOther: sum('selfOther'), unpaid: sum('unpaid'), discount: sum('discount'),
+      received: sum('received'),
+    },
+    generatedAt: new Date().toISOString(),
+  };
+}

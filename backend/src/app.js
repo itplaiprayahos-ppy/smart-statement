@@ -42,7 +42,7 @@ app.use('/api', requireAuth);
 
 // บทบาทผู้บริหาร: ดูได้เฉพาะแดชบอร์ดตัวชี้วัด (ไม่มีข้อมูลรายคนไข้ ตามหลักเข้าถึงเท่าที่จำเป็น)
 app.use('/api', (req, _res, next) => {
-  if (req.user.role !== 'executive' || req.path === '/dashboard/kpi' || req.path === '/status') return next();
+  if (req.user.role !== 'executive' || req.path === '/dashboard/kpi' || req.path === '/dashboard/revenue' || req.path === '/status') return next();
   return next(new HttpError(403, 'บทบาทผู้บริหารดูได้เฉพาะแดชบอร์ดตัวชี้วัด'));
 });
 app.use('/api/users', userRoutes);

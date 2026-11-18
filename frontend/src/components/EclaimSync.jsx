@@ -29,13 +29,13 @@ const RESULT_BADGE = {
   error: ['danger', 'ผิดพลาด'],
 };
 
+// [รหัส, ชื่อ, มีหน้ารายงานการเงิน (Statement) หรือไม่]
 const INSCLS = [
-  ['ucs', 'สิทธิหลักประกันสุขภาพถ้วนหน้า (UCS)'],
-  ['ofc', 'สิทธิข้าราชการ (OFC)'],
-  ['sss', 'สิทธิประกันสังคม (SSS)'],
-  ['lgo', 'สิทธิ อปท. (LGO)'],
-  ['bkk', 'สิทธิเจ้าหน้าที่กรุงเทพมหานคร (BKK)'],
-  ['srt', 'สิทธิเจ้าหน้าที่การรถไฟแห่งประเทศไทย (SRT)'],
+  ['ucs', 'สิทธิหลักประกันสุขภาพถ้วนหน้า (UCS)', true],
+  ['ofc', 'สิทธิข้าราชการ (OFC)', true],
+  ['lgo', 'สิทธิ อปท. (LGO)', true],
+  ['bkk', 'สิทธิเจ้าหน้าที่กรุงเทพมหานคร (BKK)', false],
+  ['srt', 'สิทธิเจ้าหน้าที่การรถไฟแห่งประเทศไทย (SRT)', false],
 ];
 
 function defaultPeriod() {
@@ -48,12 +48,15 @@ function defaultPeriod() {
  * ดึงไฟล์ REP จากเว็บ e-Claim ผ่านเบราว์เซอร์ที่เปิดบนเครื่องเซิร์ฟเวอร์ ผู้ใช้สแกน ThaiD เอง
  * แล้วเลือกไฟล์ OP ที่ยังไม่นำเข้า ระบบดาวน์โหลดและนำเข้าให้ทีละไฟล์
  */
-export default function EclaimSync({ onImported }) {
+export default function EclaimSync({ onImported, type = 'REP' }) {
+  const isStm = type === 'STM';
+  const typeName = isStm ? 'Statement (STM)' : 'REP';
   const [period, setPeriod] = useState(defaultPeriod);
   const [inscl, setInscl] = useState('ucs');
   const [session, setSession] = useState(null);
   const [chosen, setChosen] = useState(() => new Set());
   const [showAll, setShowAll] = useState(false);
+  const [reimport, setReimport] = useState(false); // อนุญาตเลือกไฟล์ที่นำเข้าแล้วมานำเข้าซ้ำ (ข้อมูลเดิมถูกอัปเดต ไม่ซ้ำซ้อน)
   const [starting, setStarting] = useState(false);
   const timer = useRef(null);
   const sessionId = useRef(null);
@@ -69,7 +72,7 @@ export default function EclaimSync({ onImported }) {
   /** ถามว่าจะบันทึกไฟล์ REP ที่โหลดมาลงเครื่องเป็น zip หรือไม่ */
   const offerZip = async (id, count) => {
     const ok = await confirmAction({
-      title: 'บันทึกไฟล์ REP ลงเครื่อง?',
+      title: `บันทึกไฟล์ ${isStm ? 'STM' : 'REP'} ลงเครื่อง?`,
       text: `ดาวน์โหลดเสร็จ ${int(count)} ไฟล์ ต้องการบันทึกไฟล์ทั้งหมดเป็น zip ลงเครื่องของคุณหรือไม่`,
       confirmText: 'บันทึกเป็น zip',
     });
@@ -133,7 +136,7 @@ export default function EclaimSync({ onImported }) {
       // ล็อกอินอยู่แล้ว: เปลี่ยนสิทธิ/เดือนในเซสชันเดิม ไม่ต้องสแกน ThaiD ใหม่
       if (sessionId.current && session && ['ready', 'imported', 'error'].includes(session.status)) {
         try {
-          const { data } = await api.post(`/nhso/sync/${sessionId.current}/list`, { inscl, month: period.month, year: period.year });
+          const { data } = await api.post(`/nhso/sync/${sessionId.current}/list`, { type, inscl, month: period.month, year: period.year });
           setSession(data);
           lastStatus.current = data.status;
           timer.current = setTimeout(poll, 1500);
@@ -144,7 +147,7 @@ export default function EclaimSync({ onImported }) {
         }
       }
       lastStatus.current = null;
-      const { data } = await api.post('/nhso/sync', { type: 'REP', inscl, month: period.month, year: period.year });
+      const { data } = await api.post('/nhso/sync', { type, inscl, month: period.month, year: period.year });
       sessionId.current = data.id;
       setSession(data);
       lastStatus.current = data.status;
@@ -173,7 +176,7 @@ export default function EclaimSync({ onImported }) {
   });
 
   const files = session?.files || [];
-  const selectable = (f) => f.type === 'OP' && f.hasExcel && !f.imported;
+  const selectable = (f) => f.type === 'OP' && f.hasExcel && (!f.imported || reimport);
   const visible = showAll ? files : files.filter((f) => f.type === 'OP');
   const results = useMemo(() => new Map((session?.importResults || []).map((r) => [r.repNo, r])), [session]);
   const chosenFiles = files.filter((f) => chosen.has(f.repNo) && selectable(f));
@@ -189,7 +192,7 @@ export default function EclaimSync({ onImported }) {
     });
     if (!ok) return;
     try {
-      const { data } = await api.post(`/nhso/sync/${sessionId.current}/import`, { repNos: chosenFiles.map((f) => f.repNo) });
+      const { data } = await api.post(`/nhso/sync/${sessionId.current}/import`, { repNos: chosenFiles.map((f) => f.repNo), force: reimport });
       setSession(data);
       lastStatus.current = 'importing';
       stopPolling();
@@ -207,7 +210,7 @@ export default function EclaimSync({ onImported }) {
     <div className="panel mb-3">
       <div className="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
         <div>
-          <div className="panel-title mb-1"><i className="bi bi-cloud-download me-2" />ดึงไฟล์ REP จาก e-Claim</div>
+          <div className="panel-title mb-1"><i className="bi bi-cloud-download me-2" />ดึงไฟล์ {typeName} จาก e-Claim</div>
           <div className="small muted">
             เปิดหน้าต่างเบราว์เซอร์บนเครื่องเซิร์ฟเวอร์ให้สแกน ThaiD เอง แล้วดาวน์โหลดเฉพาะไฟล์ OP ที่ยังไม่นำเข้า ต้องสแกนใหม่ทุกครั้งที่เซสชันหมดอายุ
           </div>
@@ -222,7 +225,7 @@ export default function EclaimSync({ onImported }) {
           <label className="form-label small mb-1" htmlFor="nhso-inscl">สิทธิ</label>
           <select id="nhso-inscl" className="form-select form-select-sm" value={inscl} disabled={running}
             onChange={(e) => setInscl(e.target.value)}>
-            {INSCLS.map(([k, name]) => <option key={k} value={k}>{name}</option>)}
+            {INSCLS.filter(([, , stm]) => !isStm || stm).map(([k, name]) => <option key={k} value={k}>{name}</option>)}
           </select>
         </div>
         <div>
@@ -264,9 +267,16 @@ export default function EclaimSync({ onImported }) {
             <div className="small">
               พบ {int(session.summary?.total)} ไฟล์ · OP {int(session.summary?.op)} (ใหม่ {int(session.summary?.newOp)}) · IP {int(session.summary?.ip)} (ข้าม)
             </div>
-            <div className="form-check form-switch m-0">
-              <input id="nhso-all" className="form-check-input" type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
-              <label className="form-check-label small" htmlFor="nhso-all">แสดงไฟล์ IP ด้วย</label>
+            <div className="d-flex flex-wrap gap-3">
+              <div className="form-check form-switch m-0" title="เลือกไฟล์ที่ระบบบอกว่านำเข้าแล้วมานำเข้าอีกครั้งได้ รายการเดิมถูกอัปเดตตาม TRAN_ID ไม่เพิ่มซ้ำ">
+                <input id="nhso-reimport" className="form-check-input" type="checkbox" checked={reimport} disabled={running}
+                  onChange={(e) => { setReimport(e.target.checked); if (!e.target.checked) setChosen((c) => new Set([...c].filter((no) => !files.find((f) => f.repNo === no)?.imported))); }} />
+                <label className="form-check-label small" htmlFor="nhso-reimport">นำเข้าซ้ำไฟล์ที่นำเข้าแล้ว</label>
+              </div>
+              <div className="form-check form-switch m-0">
+                <input id="nhso-all" className="form-check-input" type="checkbox" checked={showAll} onChange={(e) => setShowAll(e.target.checked)} />
+                <label className="form-check-label small" htmlFor="nhso-all">แสดงไฟล์ IP ด้วย</label>
+              </div>
             </div>
           </div>
 
@@ -278,12 +288,12 @@ export default function EclaimSync({ onImported }) {
                     <input type="checkbox" className="form-check-input" checked={allChecked} disabled={running || !allSelectable.length}
                       onChange={toggleAll} aria-label="เลือกไฟล์ใหม่ทั้งหมด" />
                   </th>
-                  <th>เลขที่ REP</th>
+                  <th>{isStm ? 'เลขที่เอกสาร' : 'เลขที่ REP'}</th>
                   <th>วันที่ส่ง</th>
                   <th>ประเภท</th>
-                  <th className="num">จำนวน</th>
-                  <th className="num">ผ่าน</th>
-                  <th className="num">ไม่ผ่าน</th>
+                  {!isStm && <th className="num">จำนวน</th>}
+                  {!isStm && <th className="num">ผ่าน</th>}
+                  {!isStm && <th className="num">ไม่ผ่าน</th>}
                   <th>สถานะ</th>
                 </tr>
               </thead>
@@ -304,9 +314,9 @@ export default function EclaimSync({ onImported }) {
                       <td>{f.repNo}</td>
                       <td>{f.sentAt}</td>
                       <td>{f.type || '–'}</td>
-                      <td className="num">{int(f.total)}</td>
-                      <td className="num">{int(f.passed)}</td>
-                      <td className="num">{int(f.failed)}</td>
+                      {!isStm && <td className="num">{int(f.total)}</td>}
+                      {!isStm && <td className="num">{int(f.passed)}</td>}
+                      {!isStm && <td className="num">{int(f.failed)}</td>}
                       <td>
                         <span className={`badge text-bg-${badge[0]}`}>{badge[1]}</span>
                         {res?.message && <span className="small muted ms-2">{res.message}</span>}

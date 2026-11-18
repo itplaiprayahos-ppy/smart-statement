@@ -5,6 +5,7 @@ import { asyncHandler, HttpError } from '../utils/http.js';
 import { audit } from '../utils/audit.js';
 import { listPttypes, searchItems } from '../services/hosxpService.js';
 import { env } from '../config/env.js';
+import { rebuildFundAmounts } from '../services/fundAmountService.js';
 
 const router = Router();
 
@@ -208,13 +209,16 @@ async function saveFund(req, res, originalCode) {
           [row.id, it.icode, it.item_name, it.source, oldAt.get(it.icode) || null]);
       }
     }
+    // คำนวณยอดต่อกองทุนของข้อมูล REP/STM ที่นำเข้าไว้แล้วใหม่จากข้อมูลต้นฉบับ ให้ตรงกับการตั้งค่าล่าสุด
+    // (กองทุนที่เพิ่มทีหลัง / แก้คอลัมน์ยอด / กองทุนย่อย) ไม่ต้องนำเข้าไฟล์ซ้ำ
+    f.splitRows = await rebuildFundAmounts(client);
     return f;
   }).catch((err) => {
     if (err.code === '23505') throw new HttpError(409, 'มีรหัสกองทุนนี้แล้ว');
     throw err;
   });
   await audit(req, originalCode ? 'fund_update' : 'fund_create', {
-    code: saved.code, items: saved.items.length, activities: saved.activities.map((a) => a.name), pttypes: saved.pttypes, hipdata_codes: saved.hipdataCodes,
+    code: saved.code, subfunds: saved.subfunds, split_rows: saved.splitRows, items: saved.items.length, activities: saved.activities.map((a) => a.name), pttypes: saved.pttypes, hipdata_codes: saved.hipdataCodes,
   });
   res.status(originalCode ? 200 : 201).json({ code: saved.code });
 }
