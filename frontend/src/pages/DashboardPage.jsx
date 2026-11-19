@@ -230,7 +230,6 @@ export default function DashboardPage() {
             <thead>
               <tr>
                 <SortTh k="code" sort={fundSort.sort} onSort={fundSort.toggle}>กองทุน</SortTh>
-                <SortTh k="responsible" sort={fundSort.sort} onSort={fundSort.toggle}>ผู้รับผิดชอบ</SortTh>
                 <SortTh k="patients" sort={fundSort.sort} onSort={fundSort.toggle} className="num">คนไข้</SortTh>
                 <SortTh k="eligible" sort={fundSort.sort} onSort={fundSort.toggle} className="num">visit ที่เข้าเกณฑ์</SortTh>
                 <SortTh k="send" sort={fundSort.sort} onSort={fundSort.toggle} className="num">อัตราการส่งเบิก<span className="th-sub">เป้า {tSend}%</span></SortTh>
@@ -250,7 +249,6 @@ export default function DashboardPage() {
                     <td><strong>{f.code}</strong> <span className="muted">{f.name}</span>
                       {f.item_count === 0 && !f.track_only && f.match_mode === 'items' && <div className="small text-warning-emphasis">ยังไม่ได้ตั้งค่ารายการ</div>}
                     </td>
-                    <td>{f.responsible || <span className={f.track_only ? 'muted small' : 'text-warning-emphasis small'}>ยังไม่กำหนด</span>}</td>
                     {f.track_only ? (
                       <>
                         <td className="num muted">–</td>

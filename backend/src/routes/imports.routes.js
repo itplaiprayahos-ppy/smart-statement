@@ -4,7 +4,7 @@ import { db } from '../config/db.js';
 import { requireRole } from '../middleware/auth.js';
 import { asyncHandler, HttpError } from '../utils/http.js';
 import { audit } from '../utils/audit.js';
-import { parseExcel } from '../services/excelParser.js';
+import { checkMessage, parseExcel } from '../services/excelParser.js';
 import { saveImport } from '../services/importService.js';
 
 const router = Router();
@@ -62,6 +62,8 @@ router.post('/preview', upload.single('file'), asyncHandler(async (req, res) => 
     errorCount: parsed.errorCount,
     errors: parsed.errors.slice(0, 50),
     skipped: parsed.skipped,
+    check: parsed.check || null,
+    checkText: checkMessage(parsed.check),
     sample: parsed.records.slice(0, 10).map(({ raw, line_key, ...r }) => r),
   });
 }));
@@ -79,7 +81,7 @@ router.post('/', upload.single('file'), asyncHandler(async (req, res) => {
 
   const result = await saveImport({ fileName, profile, parsed, userId: req.user.id });
   await audit(req, 'import', { fileName, batchId: result.batchId, rows: parsed.records.length });
-  res.status(201).json(result);
+  res.status(201).json({ ...result, checkText: checkMessage(result.check) });
 }));
 
 router.get('/', asyncHandler(async (req, res) => {

@@ -92,7 +92,7 @@ export function baseCte(compare) {
     FROM ng LEFT JOIN fa ON fa.gk = ng.gk
   ),
   j AS (
-    SELECT h.vn, h.hn, h.cid, h.vstdate, h.pttype, h.pttype_name, h.hipdata_code, h.pdx,
+    SELECT h.vn, h.hn, h.cid, h.vstdate, h.pttype, h.pttype_name, h.hipdata_code, h.pdx, h.pt_priority,
            h.income, h.uc_money, h.paid_self_claimable, h.paid_self_other,
            n.id AS line_id, n.rep_no, n.tran_id, n.hn AS nhso_hn, n.pid,
            COALESCE(n.patient_name, h.ptname) AS patient_name,

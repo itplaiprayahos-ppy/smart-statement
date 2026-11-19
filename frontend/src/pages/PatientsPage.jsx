@@ -205,6 +205,7 @@ function RowDetail({ r }) {
               {r.stm.tran_ids && <Field label="TRAN_ID">{r.stm.tran_ids}</Field>}
               {r.stm.docs && <Field label="เลขที่เอกสาร">{r.stm.docs}</Field>}
               {r.stm.stm_date && <Field label="งวดวันที่">{thaiDate(r.stm.stm_date)}</Field>}
+              {Math.abs(Number(r.stm.appeal || 0)) >= 0.01 && <Field label="ในนี้เป็นยอดอุทธรณ์">{money(r.stm.appeal)} <span className="small-id">รวมในโอนจริงแล้ว</span></Field>}
               {r.stm.lines > 1 && <Field label="จำนวนรอบ">{r.stm.lines} รายการ (รวมยอดทุกรอบ)</Field>}
             </div>
           )}

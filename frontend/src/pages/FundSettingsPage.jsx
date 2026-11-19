@@ -15,7 +15,7 @@ const MATCH_MODES = [
 ];
 
 const blankFund = () => ({
-  originalCode: null, code: '', name: '', columnsText: '', subfundsText: '', sort_order: 0, is_active: true, items: [], activities: [], pttypes: [],
+  originalCode: null, code: '', name: '', columnsText: '', subfundsText: '', sort_order: 0, is_active: true, items: [], activities: [], pttypes: [], ptPriorities: [],
   hipdata_codes: ['UCS'], target_send: 95, target_success: 90, target_complete: 95, track_only: false, stm_required: false,
   match_mode: 'items', icd10Text: '', icd10_scope: 'any',
 });
@@ -158,9 +158,11 @@ export default function FundSettingsPage() {
   const [pttypeNote, setPttypeNote] = useState(null);
   const [excludedHipdata, setExcludedHipdata] = useState([]);
   const [pttypeError, setPttypeError] = useState('');
+  const [priorityList, setPriorityList] = useState({ list: [], fallback: false });
 
   const loadList = useCallback(() => api.get('/funds').then((r) => setFunds(r.data)).catch(showError), []);
   useEffect(() => { loadList(); }, [loadList]);
+  useEffect(() => { api.get('/funds/pt-priorities').then((r) => setPriorityList(r.data)).catch(() => {}); }, []);
   useEffect(() => {
     api.get('/funds/pttypes')
       .then((r) => { setPttypeList(r.data.pttypes); setExcludedHipdata(r.data.excludedHipdata || []); })
@@ -198,6 +200,7 @@ export default function FundSettingsPage() {
           icd10Text: (a.icd10_codes || []).join(', '), icd10_scope: a.icd10_scope || 'any', is_active: a.is_active !== false,
         })),
         pttypes: legacyGroups && pttypeList.length ? codesOf(legacyGroups) : (data.pttypes || []),
+        ptPriorities: data.pt_priorities || [],
         hipdata_codes: legacyGroups && !pttypeList.length ? legacyGroups : [],
         track_only: !!data.track_only,
         stm_required: !!data.stm_required,
@@ -257,6 +260,7 @@ export default function FundSettingsPage() {
         icd10_scope: a.icd10_scope, is_active: a.is_active,
       })) : [],
       pttypes: form.pttypes,
+      pt_priorities: form.ptPriorities,
       // รายการรหัสสิทธิเป็นตัวกำหนด (ไม่ใช้กลุ่มสิทธิแล้ว) ยกเว้นยังโหลดรายการสิทธิจาก HOSxP ไม่ได้
       hipdata_codes: pttypeList.length ? [] : form.hipdata_codes,
       track_only: form.track_only,
@@ -437,6 +441,26 @@ export default function FundSettingsPage() {
 
               <PttypePicker key={form.originalCode || 'new'} list={pttypeList} error={pttypeError} value={form.pttypes}
                 onChange={(pttypes) => update({ pttypes })} excluded={excludedHipdata} note={pttypeNote} />
+
+              <div className="panel">
+                <div className="panel-title mb-1">
+                  ความเร่งด่วนของ visit (ovst.pt_priority) ({form.ptPriorities.length ? `นับเฉพาะ ${form.ptPriorities.length} ระดับที่เลือก` : 'ไม่กรอง'})
+                </div>
+                <div className="small muted mb-2">
+                  ติ๊กระดับที่ให้นับเข้ากองทุนนี้ เช่น AE ติ๊กเฉพาะระดับเร่งด่วน visit ที่ความเร่งด่วนไม่ตรงจะไม่เข้าเกณฑ์กองทุนนี้ (ไม่ติ๊กเลย = ไม่กรอง)
+                  ต้องดึงข้อมูล HOSxP ใหม่หลังตั้งค่าครั้งแรก เพื่อให้ visit มีค่าความเร่งด่วน
+                  {priorityList.fallback && ' · อ่านตาราง pt_priority จาก HOSxP ไม่ได้ จึงใช้รายการสำรอง'}
+                </div>
+                <div className="d-flex flex-wrap gap-3">
+                  {priorityList.list.map((pr) => (
+                    <div className="form-check" key={pr.code}>
+                      <input id={`fs-pri-${pr.code}`} className="form-check-input" type="checkbox" checked={form.ptPriorities.includes(pr.code)}
+                        onChange={(e) => update({ ptPriorities: e.target.checked ? [...form.ptPriorities, pr.code] : form.ptPriorities.filter((c) => c !== pr.code) })} />
+                      <label className="form-check-label small" htmlFor={`fs-pri-${pr.code}`}>{pr.name}</label>
+                    </div>
+                  ))}
+                </div>
+              </div>
 
               {form.match_mode !== 'rights' && (
               <div className="panel">

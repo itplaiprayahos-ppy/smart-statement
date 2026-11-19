@@ -4,7 +4,7 @@ const COLS = ['batch_id', 'claim_type', 'line_key', 'rep_no', 'tran_id', 'hn', '
   'patient_name', 'service_date', 'fund', 'claim_amount', 'compensated', 'error_code', 'fund_amounts', 'stm_doc', 'stm_period', 'raw'];
 // Statement: ยอดชดเชยสุทธิเก็บเป็น paid_amount (โอนจริง) และวันที่ของงวดเป็น stm_date
 const STM_COLS = ['batch_id', 'claim_type', 'line_key', 'tran_id', 'rep_no', 'hn', 'an', 'pid', 'patient_name',
-  'service_date', 'fund', 'claim_amount', 'paid_amount', 'error_code', 'stm_doc', 'stm_date', 'raw'];
+  'service_date', 'fund', 'claim_amount', 'paid_amount', 'error_code', 'stm_doc', 'stm_date', 'line_kind', 'raw'];
 const CHUNK = 500;
 
 /**
@@ -18,10 +18,11 @@ export async function saveImport({ fileName, profile, parsed, userId }) {
   return withTransaction(async (client) => {
     const { rows: [batch] } = await client.query(
       `INSERT INTO import_batches (file_name, claim_type, mapping_id, total_rows, error_rows, errors, imported_by,
-         stm_doc, stm_period, file_type)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) RETURNING id`,
+         stm_doc, stm_period, file_type, check_result)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING id`,
       [fileName, profile.claim_type, profile.id, parsed.totalRows, parsed.errorCount,
-        JSON.stringify(parsed.errors), userId, parsed.stmDoc, parsed.stmPeriod, profile.file_type || 'REP'],
+        JSON.stringify(parsed.errors), userId, parsed.stmDoc, parsed.stmPeriod, profile.file_type || 'REP',
+        parsed.check ? JSON.stringify(parsed.check) : null],
     );
 
     let inserted = 0;
@@ -32,7 +33,7 @@ export async function saveImport({ fileName, profile, parsed, userId }) {
       const values = chunk.map((r) => {
         const row = {
           ...r, batch_id: batch.id, raw: JSON.stringify(r.raw), fund_amounts: JSON.stringify(r.fund_amounts || {}),
-          paid_amount: r.compensated, stm_date: r.stm_period,
+          paid_amount: r.compensated, stm_date: r.stm_period, line_kind: r.line_kind || 'normal',
         };
         const placeholders = cols.map((c) => {
           params.push(row[c]);
@@ -56,6 +57,6 @@ export async function saveImport({ fileName, profile, parsed, userId }) {
       'UPDATE import_batches SET inserted_rows = $1, updated_rows = $2 WHERE id = $3',
       [inserted, updated, batch.id],
     );
-    return { batchId: batch.id, inserted, updated, errorCount: parsed.errorCount };
+    return { batchId: batch.id, inserted, updated, errorCount: parsed.errorCount, check: parsed.check || null };
   });
 }

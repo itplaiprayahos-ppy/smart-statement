@@ -49,6 +49,10 @@ const RIGHTS_OK = `
     ELSE TRUE
   END`;
 
+/** เงื่อนไขความเร่งด่วนของ visit (v.pt_priority = ovst.pt_priority) ตามการตั้งค่ากองทุน (f): ว่าง = ไม่กรอง */
+const PRIORITY_OK = `
+  (jsonb_array_length(f.pt_priorities) = 0 OR f.pt_priorities ? COALESCE(v.pt_priority, ''))`;
+
 /**
  * รหัสโรค (col) ตรงกับเงื่อนไข ICD-10 ของกองทุนอย่างน้อย 1 รายการ
  *  - "H25"      : ขึ้นต้นด้วย H25
@@ -92,6 +96,7 @@ export function fundCte() {
     JOIN funds f ON f.code = a.fund_code AND f.is_active AND NOT f.track_only AND f.match_mode = 'items'
     WHERE i.vstdate BETWEEN $1 AND $2
       AND ${RIGHTS_OK}
+      AND ${PRIORITY_OK}
       AND ${ICD_OK}
       AND ${ACT_ICD_OK}
       ${EXCLUDED_SQL}
@@ -120,6 +125,7 @@ export function fundCte() {
     WHERE i.vstdate BETWEEN $1 AND $2
       AND NOT ${HAS_ACT('f.code')}
       AND ${RIGHTS_OK}
+      AND ${PRIORITY_OK}
       AND ${ICD_OK}
       ${EXCLUDED_SQL}
       AND ($5::text IS NULL OR fi.fund_code = $5)
@@ -149,6 +155,7 @@ export function fundCte() {
       AND COALESCE(v.uc_money, 0) > 0
       AND (f.match_mode <> 'icd' OR jsonb_array_length(f.icd10_codes) > 0)
       AND ${RIGHTS_OK}
+      AND ${PRIORITY_OK}
       AND ${ICD_OK}
       ${EXCLUDED_SQL}
       AND ($5::text IS NULL OR f.code = $5)
@@ -178,6 +185,8 @@ export function fundCte() {
            CASE
              WHEN f.track_only THEN 'ติดตามยอดรับ'
              WHEN r.vn IS NULL THEN 'ไม่พบ visit ใน HOSxP'
+             WHEN jsonb_array_length(f.pt_priorities) > 0 AND NOT (f.pt_priorities ? COALESCE(r.pt_priority, ''))
+               THEN 'ความเร่งด่วนของ visit ไม่อยู่ในเงื่อนไขกองทุน'
              WHEN f.match_mode IN ('rights', 'icd') THEN 'สิทธิหรือรหัสโรคไม่อยู่ในเงื่อนไขกองทุน หรือไม่มียอดเรียกเก็บใน HOSxP'
              WHEN EXISTS (SELECT 1 FROM his_opd_items i JOIN fund_items fi ON fi.icode = i.icode
                           WHERE i.vn = r.vn AND fi.fund_code = kv.key)

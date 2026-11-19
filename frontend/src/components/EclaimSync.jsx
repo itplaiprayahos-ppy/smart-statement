@@ -319,7 +319,7 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
                       {!isStm && <td className="num">{int(f.failed)}</td>}
                       <td>
                         <span className={`badge text-bg-${badge[0]}`}>{badge[1]}</span>
-                        {res?.message && <span className="small muted ms-2">{res.message}</span>}
+                        {res?.message && <span className={`small ms-2 ${res.checkStatus === 'mismatch' ? 'text-warning-emphasis' : 'muted'}`}>{res.checkStatus === 'mismatch' && <i className="bi bi-exclamation-triangle me-1" />}{res.message}</span>}
                       </td>
                     </tr>
                   );

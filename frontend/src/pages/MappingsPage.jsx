@@ -10,7 +10,7 @@ const SEP = ' | ';
 /** ประเภทไฟล์: REP (e-Claim) · STM (Statement ยืนยันการโอนเงิน) · OLD (Statement รุ่นเก่า เลิกใช้) */
 const FILE_TYPE_LABEL = { REP: 'REP', STM: 'Statement', OLD: 'Statement รุ่นเก่า' };
 const emptyForm = (fields) => ({
-  id: null, name: '', claim_type: 'OPD', file_type: 'REP', header_row: '', sheet_name: '', is_active: true,
+  id: null, name: '', claim_type: 'OPD', file_type: 'REP', header_row: '', sheet_name: '', appeal_sheet: '', is_active: true,
   aliases: Object.fromEntries(Object.keys(fields).map((k) => [k, ''])),
 });
 
@@ -35,7 +35,7 @@ export default function MappingsPage() {
     if (m) {
       Object.assign(f, {
         id: m.id, name: m.name, claim_type: m.claim_type, file_type: m.file_type || 'REP', header_row: m.header_row ?? '',
-        sheet_name: m.sheet_name ?? '', is_active: m.is_active,
+        sheet_name: m.sheet_name ?? '', appeal_sheet: m.appeal_sheet ?? '', is_active: m.is_active,
       });
       Object.entries(m.mapping).forEach(([k, v]) => { f.aliases[k] = (Array.isArray(v) ? v : [v]).join(SEP); });
     }
@@ -50,7 +50,7 @@ export default function MappingsPage() {
     });
     const body = {
       name: form.name, claim_type: form.claim_type, file_type: form.file_type, header_row: form.header_row || null,
-      sheet_name: form.sheet_name || null, is_active: form.is_active, mapping,
+      sheet_name: form.sheet_name || null, appeal_sheet: form.file_type === 'STM' ? (form.appeal_sheet || null) : null, is_active: form.is_active, mapping,
     };
     setBusy(true);
     try {
@@ -157,6 +157,13 @@ export default function MappingsPage() {
                 <label className="form-label" htmlFor="ms">ชื่อชีต</label>
                 <input id="ms" className="form-control" placeholder="ชีตแรก" value={form.sheet_name} onChange={setF('sheet_name')} />
               </div>
+              {form.file_type === 'STM' && (
+                <div className="col-md-4">
+                  <label className="form-label" htmlFor="ma">ชีตข้อมูลอุทธรณ์ (ไม่บังคับ)</label>
+                  <input id="ma" className="form-control" placeholder="เช่น รายละเอียด(ข้อมูลอุทธรณ์)*" value={form.appeal_sheet} onChange={setF('appeal_sheet')} />
+                  <div className="form-text">ใส่ * ท้ายชื่อ = ชื่อชีตขึ้นต้นด้วยข้อความนี้ ยอดอุทธรณ์ (อาจติดลบ) รวมเป็นยอดสุทธิของ visit</div>
+                </div>
+              )}
             </div>
 
             <p className="small muted mb-2">

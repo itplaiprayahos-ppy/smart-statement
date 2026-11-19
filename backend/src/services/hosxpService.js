@@ -36,6 +36,7 @@ const OPD_SQL = `
          t.name               AS pttype_name,
          t.hipdata_code,
          v.pdx,
+         ov.pt_priority::text AS pt_priority,
          ${env.amountSource === 'opitemrece'
     ? `COALESCE(a.total, 0) AS income,
          COALESCE(a.claim, 0) AS uc_money,
@@ -49,7 +50,8 @@ const OPD_SQL = `
          NULL::numeric AS paid_unpaid, NULL::numeric AS paid_discount`}
   FROM vn_stat v
   LEFT JOIN patient p ON p.hn = v.hn
-  LEFT JOIN pttype  t ON t.pttype = v.pttype${AMOUNT_JOIN}
+  LEFT JOIN pttype  t ON t.pttype = v.pttype
+  LEFT JOIN ovst    ov ON ov.vn = v.vn${AMOUNT_JOIN}
   WHERE v.vstdate BETWEEN $1 AND $2
 `;
 const OPD_PARAMS = (from, to) => (env.amountSource === 'opitemrece' ? [from, to, env.claimPaidst] : [from, to]);
@@ -130,6 +132,23 @@ export async function listPttypes() {
   return rows;
 }
 
+/** ระดับความเร่งด่วน (pt_priority) ที่ใช้กับ ovst.pt_priority เรียงจากเร่งด่วนมากไปน้อย ใช้เมื่ออ่านตาราง lookup ใน HOSxP ไม่ได้ */
+const PRIORITY_FALLBACK = [
+  { code: '2', name: '1.Resuscitation(ผู้ป่วยวิกฤต)' }, { code: '1', name: '4.Emergent(เจ็บป่วยรุนแรง)' },
+  { code: '3', name: '3.Urgent(เจ็บป่วยปานกลาง)' }, { code: '4', name: '2.Semi Urgent(เจ็บป่วยเล็กน้อย)' },
+  { code: '0', name: '5.Non Urgent(เจ็บป่วยทั่วไป)' },
+];
+
+/** ระดับความเร่งด่วนจากตาราง lookup pt_priority ของ HOSxP (ไม่มีข้อมูลผู้ป่วย) ถ้าอ่านไม่ได้ใช้ชุดสำรอง */
+export async function listPtPriorities() {
+  try {
+    const { rows } = await hosxp.query(
+      'SELECT id::text AS code, name FROM pt_priority ORDER BY priority_code DESC NULLS LAST, id');
+    if (rows.length) return { list: rows, fallback: false };
+  } catch { /* ใช้ชุดสำรอง */ }
+  return { list: PRIORITY_FALLBACK, fallback: true };
+}
+
 /** รหัสวินิจฉัยทุกตัวของ visit (ovstdiag) ตัดจุดออก diagtype 1 = โรคหลัก */
 const DX_SQL = `
   SELECT d.vn, upper(replace(d.icd10, '.', '')) AS icd10,
@@ -166,7 +185,7 @@ export async function listDepartments() {
 
 const ITEM_COLS = ['vn', 'icode', 'vstdate', 'qty', 'sum_price', 'item_name', 'source'];
 
-const COLS = ['vn', 'hn', 'cid', 'ptname', 'vstdate', 'pttype', 'pttype_name', 'hipdata_code', 'pdx', 'income', 'uc_money',
+const COLS = ['vn', 'hn', 'cid', 'ptname', 'vstdate', 'pttype', 'pttype_name', 'hipdata_code', 'pdx', 'pt_priority', 'income', 'uc_money',
   'paid_self_claimable', 'paid_self_other', 'paid_unpaid', 'paid_discount'];
 const CHUNK = 1000;
 

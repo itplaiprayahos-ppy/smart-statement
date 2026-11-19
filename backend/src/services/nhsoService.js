@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright-core';
 import { db } from '../config/db.js';
-import { normalizeStmDoc, parseExcel } from './excelParser.js';
+import { checkMessage, normalizeStmDoc, parseExcel } from './excelParser.js';
 import { saveImport } from './importService.js';
 import { zipSync } from 'fflate';
 
@@ -732,6 +732,10 @@ export async function startImport(id, { repNos, userId, onFinish, force = false 
         r.state = 'done';
         r.message = `เพิ่ม ${saved.inserted} · อัปเดต ${saved.updated}${saved.errorCount ? ` · ผิดพลาด ${saved.errorCount} แถว` : ''}`;
         r.batchId = saved.batchId;
+        // เทียบยอดกับยอดรวมที่ สปสช. ระบุในไฟล์ (ถ้ามี): ไม่ตรง = เตือน แต่ยังนำเข้าแล้ว
+        r.checkStatus = saved.check?.status || null;
+        const ck = checkMessage(saved.check);
+        if (ck) r.message += ` · ${ck}`;
         failStreak = 0;
       } catch (err) {
         r.state = 'error';

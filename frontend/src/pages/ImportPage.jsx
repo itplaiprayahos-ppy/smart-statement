@@ -31,6 +31,17 @@ function rowRanges(nums) {
   return out.map(([a, b]) => (a === b ? `${a}` : `${a}–${b}`)).join(', ');
 }
 
+/** ผลเทียบยอดที่อ่านได้กับยอดรวมที่ สปสช. ระบุในไฟล์ (ok = เขียว, mismatch = เหลือง) */
+function CheckLine({ check, text }) {
+  if (!check || check.status === 'unknown' || !text) return null;
+  const ok = check.status === 'ok';
+  return (
+    <div className={`small mt-1 ${ok ? 'text-success' : 'text-warning-emphasis'}`}>
+      <i className={`bi ${ok ? 'bi-patch-check' : 'bi-exclamation-triangle'} me-1`} />{text}
+    </div>
+  );
+}
+
 export default function ImportPage() {
   const { isAdmin } = useAuth();
   const [allMappings, setAllMappings] = useState([]);
@@ -320,6 +331,7 @@ export default function ImportPage() {
                             {fundMissing > 0 && <span className="text-warning-emphasis"> (ไม่พบคอลัมน์กองทุน {fundMissing})</span>}
                           </span>
                         )}
+                        {x.status === 'checked' && <CheckLine check={p?.check} text={p?.checkText} />}
                         {x.status === 'invalid' && (
                           <span className="text-danger"><i className="bi bi-x-circle me-1" />
                             {x.error || (p?.missingRequired.length ? `ไม่พบคอลัมน์: ${p.missingRequired.join(', ')}` : 'ไม่มีรายการที่นำเข้าได้')}
@@ -331,6 +343,7 @@ export default function ImportPage() {
                             นำเข้าแล้ว (ใหม่ {int(x.result.inserted)}, อัปเดต {int(x.result.updated)})
                           </span>
                         )}
+                        {x.status === 'done' && <CheckLine check={x.result.check} text={x.result.checkText} />}
                         {x.status === 'failed' && <span className="text-danger"><i className="bi bi-x-circle me-1" />{x.error}</span>}
                       </td>
                       <td className="text-end">
@@ -383,6 +396,22 @@ export default function ImportPage() {
             พบ {int(preview.totalRows)} แถว นำเข้าได้ {int(preview.validRows)} แถว
             {preview.errorCount > 0 && <>, <span className="text-danger">มีปัญหา {int(preview.errorCount)} แถว</span></>}
           </p>
+
+          {preview.check?.items?.length > 0 && (
+            <div className={`alert ${preview.check.status === 'ok' ? 'alert-success' : 'alert-warning'} small py-2`}>
+              <div className="fw-semibold mb-1">
+                <i className={`bi ${preview.check.status === 'ok' ? 'bi-patch-check' : 'bi-exclamation-triangle'} me-1`} />
+                เทียบกับยอดรวมที่ สปสช. ระบุในไฟล์ (ชีตรายงานพึงรับ): {preview.check.status === 'ok' ? 'ตรงกัน' : 'ไม่ตรงกัน ตรวจก่อนนำเข้า'}
+              </div>
+              {preview.check.items.map((i) => (
+                <div key={i.kind}>
+                  {i.label}: ระบบอ่านได้ {int(i.actualRows)} รายการ {money(i.actualSum)} บาท · ไฟล์ระบุ {int(i.expectedCount)} รายการ {money(i.expectedSum)} บาท
+                  {!i.ok && <strong className="text-danger"> · ส่วนต่าง {money(i.diff)} บาท</strong>}
+                </div>
+              ))}
+              {preview.check.status !== 'ok' && <div className="mt-1">ไม่บล็อกการนำเข้า เพราะบางกรณีอธิบายได้ (เช่น แถวที่ข้ามโดยตั้งใจ) ถ้าไม่แน่ใจให้ตรวจแถวที่มีปัญหาด้านล่างก่อน</div>}
+            </div>
+          )}
 
           {preview.skipped?.count > 0 && (
             <div className="alert alert-light border small py-2">

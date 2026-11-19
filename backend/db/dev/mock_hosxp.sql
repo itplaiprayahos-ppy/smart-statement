@@ -162,3 +162,11 @@ UNION ALL
 SELECT vn, hn, vstdate, '3500002', 1, 400, '005' FROM vn_stat WHERE right(vn, 6)::int % 10 = 0
 UNION ALL
 SELECT vn, hn, vstdate, '3600001', 1, 300, '012' FROM vn_stat WHERE right(vn, 6)::int % 6 = 0;
+
+-- ความเร่งด่วนของ visit (ovst.pt_priority) และตาราง lookup pt_priority (ข้อมูลจำลอง: ทุก visit = 0 Non Urgent)
+CREATE TABLE IF NOT EXISTS ovst (vn VARCHAR(20) PRIMARY KEY, pt_priority INTEGER);
+INSERT INTO ovst (vn, pt_priority) SELECT vn, 0 FROM vn_stat ON CONFLICT (vn) DO NOTHING;
+CREATE TABLE IF NOT EXISTS pt_priority (id INTEGER PRIMARY KEY, name VARCHAR(100), priority_code INTEGER);
+INSERT INTO pt_priority (id, name, priority_code) VALUES
+  (0, '5.Non Urgent(เจ็บป่วยทั่วไป)', 1), (1, '4.Emergent(เจ็บป่วยรุนแรง)', 4), (2, '1.Resuscitation(ผู้ป่วยวิกฤต)', 5),
+  (3, '3.Urgent(เจ็บป่วยปานกลาง)', 3), (4, '2.Semi Urgent(เจ็บป่วยเล็กน้อย)', 2) ON CONFLICT (id) DO NOTHING;

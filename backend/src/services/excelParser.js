@@ -376,21 +376,142 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
     throw Object.assign(new Error('อ่านไฟล์ไม่ได้ กรุณาตรวจว่าเป็นไฟล์ Excel (.xlsx / .xls)'), { status: 400 });
   }
 
-  // เทียบชื่อชีตแบบไม่สนใจช่องว่าง/ตัวพิมพ์ และแจ้งเตือนถ้าไม่พบ
-  // sheet_name ระบุได้หลายแบบคั่นด้วย | (ลองตามลำดับ) และลงท้ายด้วย * = ชื่อขึ้นต้นด้วยข้อความนี้ (เช่น "รายละเอียด(ข้อมูลปกติ)*" ตรงกับ "รายละเอียด(ข้อมูลปกติ) 1 OP")
-  const wantedList = String(profile.sheet_name ?? '').split('|').map((x) => x.trim()).filter(Boolean);
-  let sheetName = wantedList.length ? null : wb.SheetNames[0];
-  for (const w of wantedList) {
-    const prefix = w.endsWith('*');
-    const key = norm(prefix ? w.slice(0, -1) : w);
-    sheetName = wb.SheetNames.find((n) => (prefix ? norm(n).startsWith(key) : norm(n) === key));
-    if (sheetName) break;
-  }
+  // ชื่อชีตระบุได้หลายแบบคั่นด้วย | (ลองตามลำดับ) เทียบแบบไม่สนช่องว่าง/ตัวพิมพ์ และลงท้ายด้วย * = ชื่อขึ้นต้นด้วยข้อความนี้
+  // (เช่น "รายละเอียด(ข้อมูลปกติ)*" ตรงกับ "รายละเอียด(ข้อมูลปกติ) 1 OP")
+  const findSheet = (patterns, exclude) => {
+    for (const w of String(patterns ?? '').split('|').map((x) => x.trim()).filter(Boolean)) {
+      const prefix = w.endsWith('*');
+      const key = norm(prefix ? w.slice(0, -1) : w);
+      const hit = wb.SheetNames.find((n) => n !== exclude && (prefix ? norm(n).startsWith(key) : norm(n) === key));
+      if (hit) return hit;
+    }
+    return null;
+  };
+  const hasMainPattern = String(profile.sheet_name ?? '').split('|').some((x) => x.trim());
+  const sheetName = hasMainPattern ? findSheet(profile.sheet_name) : wb.SheetNames[0];
+  // Statement: ชีต "ข้อมูลอุทธรณ์" (ยอดปรับปรุงที่ สปสช. ทำอุทธรณ์ให้ อาจติดลบ) อยู่ไฟล์เดียวกับชีตข้อมูลปกติ
+  // สปสช. แยกสองส่วนนี้ในรายงานพึงรับ และยอดสุทธิของเอกสาร = ปกติ + อุทธรณ์ จึงอ่านเป็นรายการแยก (line_kind = appeal)
+  // ใช้เลขเอกสารเดียวกับชีตปกติ ยอดรวมของ visit ที่ TRAN_ID เดียวกันจึงรวมเป็นยอดสุทธิ
+  const appealName = profile.file_type === 'STM' ? findSheet(profile.appeal_sheet, sheetName) : null;
+  const tagAppeal = (records, doc, period) => records.forEach((r) => {
+    r.line_kind = 'appeal';
+    r.line_key = `${r.line_key}|appeal`;
+    if (doc !== undefined) { r.stm_doc = doc; r.stm_period = period; }
+  });
+
   if (!sheetName) {
+    // บางไฟล์ Statement มีเฉพาะชีตข้อมูลอุทธรณ์ (ไม่มีชีตข้อมูลปกติ) อ่านชีตอุทธรณ์เป็นข้อมูลของไฟล์
+    if (appealName) {
+      const only = parseSheet(wb, appealName, profile, funds, fileName, null);
+      tagAppeal(only.records);
+      only.appealSheet = appealName;
+      only.kindTotals = { normal: { rows: 0, sum: 0 }, appeal: { rows: only.records.length, sum: sumOf(only.records) } };
+      only.check = buildCheck(only.kindTotals, readStmSummary(wb));
+      return only;
+    }
     throw Object.assign(new Error(
       `ไม่พบชีต "${profile.sheet_name}" ในไฟล์ (ชีตที่มี: ${wb.SheetNames.join(', ')})`,
     ), { status: 400 });
   }
+
+  const main = parseSheet(wb, sheetName, profile, funds, fileName, profile.header_row);
+  const kindTotals = { normal: { rows: main.records.length, sum: sumOf(main.records) } };
+  if (appealName && !main.missingRequired.length) {
+    let ap;
+    try { ap = parseSheet(wb, appealName, profile, funds, fileName, null); } catch { ap = { missingRequired: ['ชีตอุทธรณ์อ่านไม่ได้'], records: [], errors: [] }; }
+    // ชีตอุทธรณ์ที่มีแต่หัวตาราง (ไม่มีรายการ) ไม่ใช่ข้อผิดพลาด
+    if (!ap.missingRequired.length) {
+      tagAppeal(ap.records, main.stmDoc, main.stmPeriod);
+      main.records.push(...ap.records);
+      main.totalRows += ap.totalRows;
+      main.errorCount += ap.errorCount;
+      ap.errors.forEach((e) => { if (main.errors.length < MAX_ERRORS) main.errors.push({ row: e.row, message: `ชีตอุทธรณ์: ${e.message}` }); });
+      main.appealSheet = appealName;
+      kindTotals.appeal = { rows: ap.records.length, sum: sumOf(ap.records) };
+    }
+  }
+  main.kindTotals = kindTotals;
+  if (profile.file_type === 'STM') main.check = buildCheck(kindTotals, readStmSummary(wb));
+  return main;
+}
+
+const numOf = (v) => {
+  if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+  const n = Number(String(v ?? '').replace(/[,s]/g, ''));
+  return String(v ?? '').trim() !== '' && Number.isFinite(n) ? n : null;
+};
+
+/**
+ * อ่านยอดรวมที่ สปสช. ระบุไว้ในชีต "รายงานพึงรับ" ของไฟล์ Statement ไว้เทียบกับที่ระบบอ่านได้
+ * โครงสร้าง: หัวส่วน "ข้อมูลปกติ" / "ข้อมูลอุทธรณ์" -> แถวหัวตาราง (จำนวนราย, จ่ายชดเชย) -> แถวผู้ป่วยนอก -> แถว "รวม"
+ * คืน { normal?: { count, sum }, appeal?: { count, sum } } หรือ null ถ้าไม่พบชีต/รูปแบบ
+ */
+export function readStmSummary(wb) {
+  const sheet = wb.SheetNames.find((n) => norm(n).includes('พึงรับ'));
+  if (!sheet) return null;
+  const rows = XLSX.utils.sheet_to_json(wb.Sheets[sheet], { header: 1, raw: true, defval: null, blankrows: true });
+  const acc = {};
+  let kind = null;
+  let cols = null;
+  for (const row of rows) {
+    const filled = row.filter((v) => v !== null && String(v).trim() !== '');
+    const first = filled.length ? String(filled[0]).trim() : '';
+    if (filled.length === 1 && /^ข้อมูลปกติ/.test(first)) { kind = 'normal'; cols = null; acc.normal ||= { count: 0, sum: 0, total: null }; continue; }
+    if (filled.length === 1 && /^ข้อมูลอุทธรณ์/.test(first)) { kind = 'appeal'; cols = null; acc.appeal ||= { count: 0, sum: 0, total: null }; continue; }
+    if (!kind) continue;
+    const ic = row.findIndex((v) => /จำนวนราย/.test(String(v ?? '')));
+    if (ic >= 0) { cols = { count: ic, paid: row.findIndex((v) => /^จ่ายชดเชย/.test(String(v ?? '').trim())) }; continue; }
+    const it = row.findIndex((v) => String(v ?? '').trim() === 'รวม');
+    if (it >= 0) {
+      const v = row.slice(it + 1).map(numOf).find((x) => x !== null);
+      if (v !== undefined) acc[kind].total = v;
+      continue;
+    }
+    if (cols && /ผู้ป่วยนอก/.test(first)) {
+      acc[kind].count += numOf(row[cols.count]) ?? 0;
+      acc[kind].sum += cols.paid >= 0 ? (numOf(row[cols.paid]) ?? 0) : 0;
+    }
+  }
+  const out = {};
+  for (const [k, v] of Object.entries(acc)) out[k] = { count: v.count, sum: Math.round((v.total ?? v.sum) * 100) / 100 };
+  return Object.keys(out).length ? out : null;
+}
+
+const KIND_LABEL = { normal: 'ข้อมูลปกติ', appeal: 'ข้อมูลอุทธรณ์' };
+
+/**
+ * เทียบยอดที่ระบบอ่านได้ (kindTotals) กับยอดรวมที่ สปสช. ระบุในไฟล์ (summary)
+ * status: ok = ตรงทุกส่วน · mismatch = มีส่วนที่จำนวนรายการหรือยอดไม่ตรง · unknown = ไม่พบยอดรวมในไฟล์ให้เทียบ
+ */
+export function buildCheck(kindTotals, summary) {
+  if (!summary) return { status: 'unknown', items: [] };
+  const items = Object.entries(summary).map(([kind, exp]) => {
+    const act = kindTotals?.[kind] || { rows: 0, sum: 0 };
+    const diff = Math.round((act.sum - exp.sum) * 100) / 100;
+    return {
+      kind, label: KIND_LABEL[kind], expectedCount: exp.count, expectedSum: exp.sum,
+      actualRows: act.rows, actualSum: act.sum, diff, ok: Math.abs(diff) < 0.01 && act.rows === exp.count,
+    };
+  });
+  return { status: items.every((i) => i.ok) ? 'ok' : 'mismatch', items };
+}
+
+/** ข้อความสั้นสรุปผลเทียบ ใช้แสดงในผลนำเข้า */
+export function checkMessage(check) {
+  if (!check || check.status === 'unknown') return '';
+  const money = (n) => Number(n).toLocaleString('th-TH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  if (check.status === 'ok') {
+    const main = check.items.find((i) => i.kind === 'normal') || check.items[0];
+    return `ยอดตรงกับไฟล์ สปสช. (${money(check.items.reduce((a, i) => a + i.expectedSum, 0))} บาท${main ? ` · ${Number(main.expectedCount).toLocaleString('th-TH')} รายการ` : ''})`;
+  }
+  return 'ยอดไม่ตรงกับไฟล์ สปสช.: ' + check.items.filter((i) => !i.ok)
+    .map((i) => `${i.label} อ่านได้ ${i.actualRows} รายการ ${money(i.actualSum)} แต่ไฟล์ระบุ ${i.expectedCount} รายการ ${money(i.expectedSum)}`).join(' · ');
+}
+
+const sumOf = (list) => Math.round(list.reduce((a, r) => a + (Number(r.compensated) || 0), 0) * 100) / 100;
+
+/** อ่านข้อมูลจากชีตเดียว (headerRow = เลขแถวหัวตารางที่กำหนดไว้ หรือ null = ตรวจหาเอง) */
+function parseSheet(wb, sheetName, profile, funds, fileName, headerRow) {
   const ws = wb.Sheets[sheetName];
   // เก็บแถวว่างไว้ด้วย เพื่อให้เลขแถวตรงกับที่ผู้ใช้เห็นใน Excel
   const rows = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: null, blankrows: true });
@@ -398,7 +519,7 @@ export function parseExcel(buffer, profile, funds = [], fileName = '') {
   const offset = range.s.r; // ข้อมูลอาจไม่ได้เริ่มที่แถว 1
   fillHorizontalMerges(rows, ws, offset, range.s.c);
 
-  const headerIdx = profile.header_row ? profile.header_row - 1 - offset : detectHeaderRow(rows, profile.mapping);
+  const headerIdx = headerRow ? headerRow - 1 - offset : detectHeaderRow(rows, profile.mapping);
   if (headerIdx < 0 || !rows[headerIdx]) {
     throw Object.assign(new Error(
       'ไม่พบแถวหัวตารางที่ตรงกับรูปแบบไฟล์ที่เลือก กรุณาตรวจชื่อหัวคอลัมน์ในหน้า "รูปแบบไฟล์"',

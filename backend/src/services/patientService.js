@@ -154,6 +154,7 @@ async function loadAll(range) {
     listPoints(), pointEntries(range), departments(),
     // Statement รวมทุกรอบต่อ TRAN_ID (has_rep = มี TRAN_ID นี้ใน REP ที่นำเข้าแล้ว ไม่จำกัดช่วงวันที่)
     db.query(`SELECT s.tran_id, SUM(s.paid_amount) AS paid, COUNT(*)::int AS lines,
+                     COALESCE(SUM(s.paid_amount) FILTER (WHERE s.line_kind = 'appeal'), 0) AS appeal,
                      string_agg(DISTINCT s.stm_doc, ', ') AS docs, MAX(s.stm_date)::text AS stm_date,
                      MAX(s.pid) AS pid, MAX(s.hn) AS hn, MAX(s.service_date)::text AS sdate,
                      MAX(s.patient_name) AS patient_name, MAX(s.fund) AS fund,
@@ -272,6 +273,7 @@ function stmInfo(linked, loose) {
   return {
     paid: round2(linked.reduce((a, g) => a + num(g.paid), 0)),          // โอนจริง (STM) ของ TRAN_ID ที่อยู่ใน REP
     total: round2(all.reduce((a, g) => a + num(g.paid), 0)),            // รวมทุกรายการ Statement ของแถว
+    appeal: round2(all.reduce((a, g) => a + num(g.appeal), 0)),         // ส่วนที่เป็นยอดอุทธรณ์ (อาจติดลบ) รวมอยู่ในยอดโอนจริงแล้ว
     linked: linked.length > 0,
     tran_ids: linked.map((g) => g.tran_id).join(', ') || null,
     no_rep: loose.filter((g) => !g.has_rep).map((g) => ({ tran_id: g.tran_id, paid: num(g.paid) })),
