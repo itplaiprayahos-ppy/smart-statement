@@ -42,8 +42,14 @@ export const REPORT_TYPES = {
 const ISSUES_SQL = `array_to_string(array_remove(ARRAY[
     CASE WHEN fund_status NOT IN ('EXTRA_PAID', 'RECEIVED') AND (cid IS NULL OR cid !~ '^[0-9]{13}$')
          THEN 'ไม่มีเลขบัตรประชาชนหรือไม่ครบ 13 หลัก' END,
+    CASE WHEN fund_status NOT IN ('EXTRA_PAID', 'RECEIVED') AND cid ~ '^[0-9]{13}$'
+              AND ((11 - ((SELECT SUM(substr(cid, g, 1)::int * (14 - g)) FROM generate_series(1, 12) g) % 11)) % 10)
+                  <> substr(cid, 13, 1)::int
+         THEN 'เลขบัตรประชาชนไม่ผ่านการตรวจ check digit (พิมพ์ผิดหรือเลขต่างด้าว)' END,
     CASE WHEN fund_status NOT IN ('EXTRA_PAID', 'RECEIVED') AND COALESCE(TRIM(pdx), '') = ''
          THEN 'ไม่มีรหัสโรคหลัก (PDX)' END,
+    CASE WHEN fund_status NOT IN ('EXTRA_PAID', 'RECEIVED') AND UPPER(COALESCE(TRIM(pdx), '')) ~ '^([V-Y]|M[89])'
+         THEN 'PDX เป็นรหัสสาเหตุภายนอก/morphology ไม่ควรเป็นโรคหลัก' END,
     CASE WHEN missing_required IS NOT NULL THEN 'ขาดรายการจำเป็น' END,
     CASE WHEN missing_common IS NOT NULL THEN 'ขาดรายการที่เคสได้รับเงินมักมี' END,
     CASE WHEN fund_status = 'DENIED' THEN 'ถูกปฏิเสธ: ' || COALESCE(error_code, '') END

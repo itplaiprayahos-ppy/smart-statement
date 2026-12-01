@@ -61,6 +61,11 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
   const timer = useRef(null);
   const sessionId = useRef(null);
   const lastStatus = useRef(null);
+  const batchRunning = useRef(false);
+  const [batchOpen, setBatchOpen] = useState(false);
+  const [batchFrom, setBatchFrom] = useState(defaultPeriod);
+  const [batchTo, setBatchTo] = useState(defaultPeriod);
+  const [batchInscls, setBatchInscls] = useState(() => new Set(['ucs']));
 
   const years = useMemo(() => {
     const now = new Date().getFullYear() + 543;
@@ -102,7 +107,13 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
         // เลือกไฟล์ OP ใหม่ให้อัตโนมัติ (เฉพาะที่ยังไม่นำเข้า)
         setChosen(new Set(data.files.filter((f) => f.type === 'OP' && !f.imported && f.hasExcel).map((f) => f.repNo)));
       }
-      if (data.status === 'imported' && lastStatus.current === 'importing') {
+      if (data.status === 'imported' && batchRunning.current) {
+        batchRunning.current = false;
+        onImported?.();
+        const t = data.batch?.totals;
+        if (t) notifySuccess(`ดึง ${int(t.jobs)} งาน: นำเข้า ${int(t.done)} ไฟล์ · ข้าม ${int(t.skipped)} · ผิดพลาด ${int(t.error)}${t.aborted ? ' · หยุดกลางทาง' : ''}`);
+        if (data.downloadedCount > 0) offerZip(id, data.downloadedCount);
+      } else if (data.status === 'imported' && lastStatus.current === 'importing') {
         onImported?.();
         const r = data.summary?.result;
         if (r) notifySuccess(`นำเข้า ${int(r.done)} ไฟล์ · ข้าม ${int(r.skipped)} · ผิดพลาด ${int(r.error)}`);
@@ -123,7 +134,7 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
   // ปิดเซสชัน/เบราว์เซอร์เมื่อออกจากหน้า (ไม่ปล่อยค้าง) ยกเว้นกำลังนำเข้าอยู่
   useEffect(() => () => {
     stopPolling();
-    if (sessionId.current && lastStatus.current !== 'importing') {
+    if (sessionId.current && lastStatus.current !== 'importing' && !batchRunning.current) {
       api.delete(`/nhso/sync/${sessionId.current}`).catch(() => {});
     }
   }, []);
@@ -202,6 +213,34 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
     }
   };
 
+  const batchList = INSCLS.filter(([, , stm]) => !isStm || stm);
+  const batchMonths = (batchTo.year * 12 + batchTo.month) - (batchFrom.year * 12 + batchFrom.month) + 1;
+  const batchJobs = batchMonths * batchInscls.size;
+  const batchValid = batchMonths >= 1 && batchMonths <= 12 && batchInscls.size > 0;
+  const canBatch = session && ['ready', 'imported', 'error'].includes(session.status) && !running;
+
+  const runBatch = async () => {
+    const ok = await confirmAction({
+      title: `ดึง ${typeName} หลายเดือน?`,
+      text: `${int(batchMonths)} เดือน × ${int(batchInscls.size)} สิทธิ = ${int(batchJobs)} งาน ระบบจะอ่านรายการและนำเข้าไฟล์ OP ที่ยังไม่เคยนำเข้าให้ต่อเนื่องโดยไม่ต้องสแกน ThaiD ใหม่ ${reimport ? '(นำเข้าซ้ำทุกไฟล์)' : 'ไฟล์ที่นำเข้าแล้วจะถูกข้าม'}`,
+      confirmText: 'เริ่มดึง',
+    });
+    if (!ok) return;
+    try {
+      const { data } = await api.post(`/nhso/sync/${sessionId.current}/batch`, {
+        inscls: [...batchInscls], types: [type], from: batchFrom, to: batchTo, force: reimport,
+      });
+      setSession(data);
+      setChosen(new Set());
+      batchRunning.current = true;
+      lastStatus.current = data.status;
+      stopPolling();
+      timer.current = setTimeout(poll, 1500);
+    } catch (err) {
+      showError(err);
+    }
+  };
+
   const allSelectable = visible.filter(selectable);
   const allChecked = allSelectable.length > 0 && allSelectable.every((f) => chosen.has(f.repNo));
   const toggleAll = () => setChosen(allChecked ? new Set() : new Set(allSelectable.map((f) => f.repNo)));
@@ -259,6 +298,68 @@ export default function EclaimSync({ onImported, type = 'REP' }) {
       )}
       {session?.status === 'error' && (
         <div className="alert alert-danger py-2 mt-3 mb-0" role="alert">{session.message}</div>
+      )}
+
+      {session && (canBatch || session.batch) && (
+        <div className="mt-3 border rounded p-2">
+          <button type="button" className="btn btn-sm btn-link p-0" onClick={() => setBatchOpen((v) => !v)}>
+            <i className={`bi ${batchOpen || session.batch ? 'bi-chevron-down' : 'bi-chevron-right'} me-1`} />ดึงหลายเดือน/หลายสิทธิในครั้งเดียว (สแกน ThaiD ครั้งเดียว)
+          </button>
+          {(batchOpen || session.batch) && (
+            <div className="mt-2">
+              <div className="d-flex flex-wrap gap-2 align-items-end">
+                {[['ตั้งแต่', batchFrom, setBatchFrom], ['ถึง', batchTo, setBatchTo]].map(([label, val, set]) => (
+                  <div key={label} className="d-flex gap-1 align-items-end">
+                    <div>
+                      <label className="form-label small mb-1">{label}</label>
+                      <select className="form-select form-select-sm" value={val.month} disabled={!canBatch}
+                        onChange={(e) => set({ ...val, month: Number(e.target.value) })} aria-label={`เดือน${label}`}>
+                        {TH_MONTHS.map((m, i) => <option key={m} value={i + 1}>{m}</option>)}
+                      </select>
+                    </div>
+                    <select className="form-select form-select-sm" value={val.year} disabled={!canBatch}
+                      onChange={(e) => set({ ...val, year: Number(e.target.value) })} aria-label={`ปี${label}`}>
+                      {years.map((y) => <option key={y} value={y}>{y}</option>)}
+                    </select>
+                  </div>
+                ))}
+                <div className="d-flex flex-wrap gap-2">
+                  {batchList.map(([k, name]) => (
+                    <div className="form-check m-0" key={k}>
+                      <input id={`nhso-b-${k}`} className="form-check-input" type="checkbox" disabled={!canBatch} checked={batchInscls.has(k)}
+                        onChange={(e) => setBatchInscls((cur) => { const n = new Set(cur); if (e.target.checked) n.add(k); else n.delete(k); return n; })} />
+                      <label className="form-check-label small" htmlFor={`nhso-b-${k}`}>{name.replace(/^.*\(/, '').replace(')', '')}</label>
+                    </div>
+                  ))}
+                </div>
+                <button type="button" className="btn btn-sm btn-primary" disabled={!canBatch || !batchValid} onClick={runBatch}>
+                  <i className="bi bi-collection me-1" />ดึง {int(batchJobs)} งาน
+                </button>
+              </div>
+              {!batchValid && <div className="small text-danger mt-1">เลือกช่วงเดือน 1–12 เดือน (เดือนสิ้นสุดต้องไม่ก่อนเดือนเริ่ม) และอย่างน้อย 1 สิทธิ</div>}
+              <div className="small muted mt-1">ข้ามไฟล์ที่นำเข้าแล้ว (เปิด "นำเข้าซ้ำ" ด้านล่างเพื่อนำเข้าซ้ำทั้งหมด) · หยุดทั้งชุดถ้าเซสชันหมดอายุ</div>
+              {session.batch && (
+                <div className="table-wrap mt-2" style={{ maxHeight: 260, overflowY: 'auto' }}>
+                  <table className="table data-table table-sm align-middle mb-0">
+                    <thead><tr><th>งาน</th><th className="num">ไฟล์</th><th>ผล</th></tr></thead>
+                    <tbody>
+                      {session.batch.jobs.map((j) => {
+                        const b = { pending: ['secondary', 'รอ'], listing: ['info', 'อ่านรายการ'], importing: ['info', 'นำเข้า'], done: ['success', 'เสร็จ'], warn: ['warning', 'มีผิดพลาด'], empty: ['secondary', 'ว่าง'], skipped: ['secondary', 'ข้าม'], error: ['danger', 'ผิดพลาด'] }[j.state] || ['secondary', j.state];
+                        return (
+                          <tr key={`${j.type}${j.inscl}${j.year}${j.month}`}>
+                            <td>{j.type} {j.inscl.toUpperCase()} {TH_MONTHS[j.month - 1]} {j.year}</td>
+                            <td className="num">{int(j.files)}</td>
+                            <td><span className={`badge text-bg-${b[0]} me-2`}>{b[1]}</span><span className="small muted">{j.message}</span></td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       )}
 
       {files.length > 0 && (

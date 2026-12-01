@@ -3,7 +3,7 @@ import rateLimit from 'express-rate-limit';
 import { requireRole } from '../middleware/auth.js';
 import { asyncHandler, HttpError } from '../utils/http.js';
 import { audit } from '../utils/audit.js';
-import { INSCLS, getSession, nhsoSyncEnabled, relistSession, startImport, startSession, stopSession, zipDownloads } from '../services/nhsoService.js';
+import { INSCLS, getSession, nhsoSyncEnabled, relistSession, startBatch, startImport, startSession, stopSession, zipDownloads } from '../services/nhsoService.js';
 
 /** นำเข้าได้ครั้งละไม่เกินกี่ไฟล์ (กันดึงถี่/ยาวเกินไป) */
 const MAX_IMPORT_FILES = 60;
@@ -82,6 +82,47 @@ router.post('/sync/:id/list', asyncHandler(async (req, res) => {
     throw err;
   }
   await audit(req, 'nhso_sync_relist', { type: req.body?.type === 'STM' ? 'STM' : 'REP', inscl, month, year });
+  res.status(202).json(session);
+}));
+
+/**
+ * ดึงหลายเดือน/หลายสิทธิต่อเนื่องในเซสชันเดิม (สแกน ThaiD ครั้งเดียว)
+ *   { inscls: ['ucs','ofc'], types: ['REP','STM'], from: { month, year }, to: { month, year }, force? }
+ * สร้างงาน = สิทธิ × ประเภท × เดือน (ช่วงไม่เกิน 12 เดือน) ดูความคืบหน้าที่ GET /sync/:id (batch)
+ */
+router.post('/sync/:id/batch', asyncHandler(async (req, res) => {
+  const toBe = (v) => { const n = Number(v); return n < 2400 ? n + 543 : n; };
+  const inscls = [...new Set((Array.isArray(req.body?.inscls) ? req.body.inscls : []).map((x) => String(x).toLowerCase()))];
+  const types = [...new Set((Array.isArray(req.body?.types) ? req.body.types : ['REP']).map(String))];
+  if (!inscls.length || inscls.some((x) => !INSCLS[x])) throw new HttpError(400, 'สิทธิไม่ถูกต้อง');
+  if (!types.length || types.some((t) => !['REP', 'STM'].includes(t))) throw new HttpError(400, 'ประเภทไฟล์ต้องเป็น REP หรือ STM');
+  const f = { m: Number(req.body?.from?.month), y: toBe(req.body?.from?.year) };
+  const t = { m: Number(req.body?.to?.month), y: toBe(req.body?.to?.year) };
+  for (const x of [f, t]) {
+    if (!Number.isInteger(x.m) || x.m < 1 || x.m > 12 || !Number.isInteger(x.y) || x.y < 2550 || x.y > 2600) throw new HttpError(400, 'เดือน/ปีไม่ถูกต้อง');
+  }
+  const start = f.y * 12 + f.m - 1;
+  const end = t.y * 12 + t.m - 1;
+  if (end < start) throw new HttpError(400, 'ช่วงเดือนไม่ถูกต้อง (เดือนสิ้นสุดต้องไม่ก่อนเดือนเริ่ม)');
+  if (end - start >= 12) throw new HttpError(400, 'เลือกช่วงได้ไม่เกิน 12 เดือนต่อครั้ง');
+  const jobs = [];
+  for (let k = start; k <= end; k += 1) {
+    for (const inscl of inscls) {
+      for (const type of types) jobs.push({ type, inscl, month: (k % 12) + 1, year: Math.floor(k / 12) });
+    }
+  }
+  const force = req.body?.force === true;
+  let session;
+  try {
+    session = await startBatch(req.params.id, {
+      jobs, userId: req.user.id, force,
+      onFinish: (totals) => audit(req, 'nhso_batch_finish', { inscls, types, force, ...totals }),
+    });
+  } catch (err) {
+    if (err.status) throw new HttpError(err.status, err.message);
+    throw err;
+  }
+  await audit(req, 'nhso_batch_start', { inscls, types, from: f, to: t, force, jobs: jobs.length });
   res.status(202).json(session);
 }));
 

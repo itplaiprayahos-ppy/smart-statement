@@ -81,6 +81,7 @@ function publicView(s, verbose = false) {
     files,
     summary: s.summary || null,
     importResults: s.importResults || null,
+    batch: s.batch || null,
     downloadedCount: s.downloads?.length || 0,
     // รายการหน้าที่เบราว์เซอร์เปิดอยู่ (มี URL ธุรกรรม ThaiD) แสดงเฉพาะสคริปต์ทดสอบในเครื่อง ไม่ส่งให้ผู้ใช้เว็บ
     debug: s.debug ? (verbose ? s.debug : { rows: s.debug.rows, skipped: s.debug.skipped, duplicatesDropped: s.debug.duplicatesDropped }) : null,
@@ -172,7 +173,7 @@ export async function relistSession(id, ownerId, { type = 'REP', inscl = 'ucs', 
   if (!['ready', 'imported', 'error'].includes(s.status) || !s.page) throw fail(409, 'เซสชันยังไม่พร้อมดึงรายการใหม่');
 
   touch(s);
-  Object.assign(s, { type, inscl, month, year, status: 'listing', message: `กำลังอ่านรายการไฟล์ ${TYPE_LABEL[type]}`, files: [], summary: null, importResults: null, downloads: null });
+  Object.assign(s, { type, inscl, month, year, status: 'listing', message: `กำลังอ่านรายการไฟล์ ${TYPE_LABEL[type]}`, files: [], summary: null, importResults: null, downloads: null, batch: null });
   (async () => {
     // เซสชันหมดอายุที่ฝั่ง e-Claim: หน้าจะเด้งกลับไปหน้าล็อกอิน (หาช่องเลือกเดือน/ปีไม่เจอ)
     const parsed = await loadListing(s.page, type, inscl, month, year);
@@ -681,19 +682,32 @@ export async function startImport(id, { repNos, userId, onFinish, force = false 
   const bad = targets.filter((f) => f.type !== 'OP' || !(f.excelUrl || typeof f.clickDl === 'number'));
   if (bad.length) throw fail(400, `นำเข้าได้เฉพาะไฟล์ OP ที่มีลิงก์ Excel: ${bad.map((f) => f.repNo).join(', ')}`);
 
+  runImport(s, targets, { userId, force, onFinish }).catch((err) => {
+    s.status = 'error';
+    s.message = `นำเข้าไม่สำเร็จ: ${String(err.message || err).split('\n')[0]}`;
+  });
+  return publicView(s);
+}
+
+/**
+ * ตัวนำเข้าจริง (ใช้ทั้งนำเข้าที่เลือกเอง และโหมดดึงหลายเดือน)
+ *  accumulate = สะสมไฟล์ที่โหลดไว้ใน s.downloads ต่อจากงานก่อนหน้า (โหมดหลายเดือน)
+ *  finish = false → ไม่ตั้งสถานะ imported ตอนจบ (ผู้เรียกจะตั้งเองหลังจบทุกงาน)
+ * คืนจำนวน { done, skipped, error }
+ */
+async function runImport(s, targets, { userId, force = false, accumulate = false, finish = true, onFinish } = {}) {
   touch(s);
   s.status = 'importing';
   s.importResults = targets.map((f) => ({ repNo: f.repNo, fileName: f.fileName, state: 'pending', message: '' }));
   s.message = `กำลังนำเข้า 0/${targets.length} ไฟล์`;
-
-  (async () => {
+  {
     const profile = await loadProfile(s.type, s.inscl);
     // Statement ไม่แยกยอดรายกองทุน (เหมือนหน้านำเข้าไฟล์)
     const { rows: funds } = s.type === 'STM' ? { rows: [] }
       : await db.query('SELECT code, stm_columns, rep_subfunds FROM funds WHERE is_active ORDER BY sort_order, code');
     let failStreak = 0;
-    s.downloads = [];
-    let savedBytes = 0;
+    if (!accumulate || !s.downloads) s.downloads = [];
+    let savedBytes = s.downloads.reduce((n, d) => n + d.buffer.length, 0);
     // ดาวน์โหลดไฟล์ถัดไปล่วงหน้าระหว่างที่นำเข้าไฟล์ปัจจุบัน (ยังโหลดทีละไฟล์ ไม่ยิงพร้อมกัน)
     const startDownload = (idx) => {
       const p = (async () => {
@@ -746,14 +760,92 @@ export async function startImport(id, { repNos, userId, onFinish, force = false 
     }
     await markImported(s).catch(() => {});
     const count = (st) => s.importResults.filter((x) => x.state === st).length;
-    s.summary = { ...s.summary, result: { done: count('done'), skipped: count('skipped'), error: count('error') } };
+    const result = { done: count('done'), skipped: count('skipped'), error: count('error') };
+    s.summary = { ...s.summary, result };
+    if (finish) {
+      s.status = 'imported';
+      touch(s, AFTER_IMPORT_IDLE_MS);
+      s.message = `นำเข้าเสร็จ: สำเร็จ ${result.done} · ข้าม ${result.skipped} · ผิดพลาด ${result.error}`;
+      await onFinish?.({ files: targets.length, ...result });
+    }
+    return result;
+  }
+}
+
+const BATCH_MAX_JOBS = 48; // สิทธิ × เดือน ต่อครั้ง (เช่น 4 สิทธิ × 12 เดือน)
+
+/**
+ * ดึงหลายเดือน/หลายสิทธิต่อเนื่องในเซสชันเดียว (สแกน ThaiD ครั้งเดียว)
+ * jobs: [{ type, inscl, month, year }] — แต่ละงาน = อ่านรายการ + นำเข้าไฟล์ OP ที่ยังไม่เคยนำเข้า (force = นำเข้าซ้ำทั้งหมด)
+ * ไฟล์ที่นำเข้าแล้วถูกข้ามอัตโนมัติ งานที่ไม่มีไฟล์ถือว่าว่าง (ไม่ใช่ข้อผิดพลาด)
+ * หยุดทั้งชุดเมื่ออ่านรายการไม่ได้ (มักเพราะเซสชัน e-Claim หมดอายุ) หรือนำเข้าล้มเหลวติดกันทั้งงาน
+ * ผู้เรียกโพลสถานะจาก getSession (batch.jobs มีผลรายงาน)
+ */
+export async function startBatch(id, { jobs, userId, force = false, onFinish }) {
+  const fail = (status, msg) => Object.assign(new Error(msg), { status });
+  const s = current && current.id === id && owns(current, userId ?? undefined) ? current : null;
+  if (!s || !s.browser || !s.context) throw fail(404, 'ไม่พบเซสชันที่ล็อกอินอยู่ (ต้องเริ่มใหม่และสแกน ThaiD)');
+  if (!['ready', 'imported', 'error'].includes(s.status) || !s.page) throw fail(409, 'เซสชันยังไม่พร้อม (รอให้งานก่อนหน้าเสร็จก่อน)');
+  if (!Array.isArray(jobs) || !jobs.length) throw fail(400, 'ไม่มีงานที่จะดึง');
+  if (jobs.length > BATCH_MAX_JOBS) throw fail(400, `ดึงได้ครั้งละไม่เกิน ${BATCH_MAX_JOBS} งาน (สิทธิ × เดือน)`);
+  jobs.forEach((j) => checkTarget(j.type, j.inscl));
+
+  touch(s);
+  s.batch = {
+    startedAt: new Date().toISOString(),
+    force,
+    jobs: jobs.map((j) => ({ ...j, state: 'pending', message: '', files: 0, done: 0, skipped: 0, error: 0 })),
+  };
+  s.downloads = [];
+  s.importResults = null;
+  s.summary = null;
+  s.files = [];
+
+  (async () => {
+    let aborted = null;
+    for (let i = 0; i < s.batch.jobs.length; i += 1) {
+      const job = s.batch.jobs[i];
+      if (!s.browser) aborted = aborted || 'เบราว์เซอร์ถูกปิด';
+      if (aborted) { job.state = 'skipped'; job.message = aborted; continue; }
+      const label = `${TYPE_LABEL[job.type]} ${INSCLS[job.inscl].code} ${String(job.month).padStart(2, '0')}/${job.year}`;
+      try {
+        Object.assign(s, { type: job.type, inscl: job.inscl, month: job.month, year: job.year, status: 'listing', files: [], summary: null });
+        job.state = 'listing';
+        s.message = `งานที่ ${i + 1}/${s.batch.jobs.length}: อ่านรายการ ${label}`;
+        touch(s);
+        const parsed = await loadListing(s.page, job.type, job.inscl, job.month, job.year);
+        s.debug = parsed.debug;
+        s.files = parsed.files;
+        await markImported(s);
+        job.files = s.files.length;
+        const targets = s.files.filter((f) => f.type === 'OP' && (f.excelUrl || typeof f.clickDl === 'number') && (force || !f.imported));
+        if (!s.files.length) { job.state = 'empty'; job.message = 'ไม่มีไฟล์ในเดือนนี้'; continue; }
+        if (!targets.length) { job.state = 'done'; job.message = 'นำเข้าครบแล้ว ไม่มีไฟล์ใหม่'; continue; }
+        job.state = 'importing';
+        s.message = `งานที่ ${i + 1}/${s.batch.jobs.length}: นำเข้า ${label} (${targets.length} ไฟล์)`;
+        const r = await runImport(s, targets, { userId, force, accumulate: true, finish: false });
+        Object.assign(job, r);
+        job.results = s.importResults.map((x) => ({ repNo: x.repNo, state: x.state, message: x.message, checkStatus: x.checkStatus || null }));
+        job.state = r.error ? 'warn' : 'done';
+        job.message = `สำเร็จ ${r.done} · ข้าม ${r.skipped} · ผิดพลาด ${r.error}`;
+        if (r.error && !r.done) aborted = `หยุดเพราะ ${label} นำเข้าไม่สำเร็จเลย (เซสชันอาจหมดอายุ)`;
+      } catch (err) {
+        job.state = 'error';
+        job.message = String(err.message || err).split('\n')[0];
+        aborted = `หยุดเพราะ ${label} อ่านรายการไม่ได้ (เซสชัน e-Claim อาจหมดอายุ ให้เริ่มใหม่และสแกน ThaiD)`;
+      }
+    }
+    const sum = (k) => s.batch.jobs.reduce((n, j) => n + (j[k] || 0), 0);
+    const totals = { jobs: s.batch.jobs.length, done: sum('done'), skipped: sum('skipped'), error: sum('error'), aborted: Boolean(aborted) };
+    s.batch.finishedAt = new Date().toISOString();
+    s.batch.totals = totals;
     s.status = 'imported';
     touch(s, AFTER_IMPORT_IDLE_MS);
-    s.message = `นำเข้าเสร็จ: สำเร็จ ${count('done')} · ข้าม ${count('skipped')} · ผิดพลาด ${count('error')}`;
-    await onFinish?.({ files: targets.length, ...s.summary.result });
+    s.message = `ดึงหลายเดือนเสร็จ: นำเข้า ${totals.done} ไฟล์ · ข้าม ${totals.skipped} · ผิดพลาด ${totals.error}${aborted ? ` · ${aborted}` : ''}`;
+    await onFinish?.(totals);
   })().catch((err) => {
     s.status = 'error';
-    s.message = `นำเข้าไม่สำเร็จ: ${String(err.message || err).split('\n')[0]}`;
+    s.message = `ดึงหลายเดือนไม่สำเร็จ: ${String(err.message || err).split('\n')[0]}`;
   });
   return publicView(s);
 }
